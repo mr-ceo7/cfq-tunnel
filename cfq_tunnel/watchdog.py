@@ -27,7 +27,11 @@ class Settings:
     metrics: str = "127.0.0.1:20242"  # cloudflared metrics address (each tunnel on a machine needs its own)
     binary: str = ""
     startup_timeout: float = 60.0     # how long cloudflared may take to report an address
-    settle_timeout: float = 60.0      # how long a new hostname may take to start answering
+    # How long a new hostname may take to start answering. Resolvers may cache "no such name" for 60 s, so this
+    # has to leave room for at least one fresh lookup after an early check.
+    settle_timeout: float = 150.0
+    retry_delay: float = 5.0          # wait after a failed launch; doubles each time in a row...
+    max_retry_delay: float = 300.0    # ...up to this
     extra_args: list = field(default_factory=list)
 
 
@@ -103,6 +107,7 @@ class Watchdog:
         self.restarts = 0
         self.failures = 0
         self.origin_down = False
+        self.failed_launches = 0  # in a row
 
     def _pause(self, seconds):
         """Sleep in short slices: time.sleep() resumes after a signal, which would delay stop()."""
@@ -130,13 +135,34 @@ class Watchdog:
         return ""
 
     def _settle(self, host):
-        """A brand-new hostname takes a few seconds to resolve; wait for it before publishing."""
+        """
+        Wait for a brand-new hostname to answer before publishing it. While the origin itself is down the
+        hostname can't prove itself, so that time doesn't count.
+        """
         deadline = self._clock() + self.settings.settle_timeout
-        while self.running and self._clock() < deadline:
+        while self.running and self.process.poll() is None and self._clock() < deadline:
             if self._healthy(host):
+                self._origin_recovered()
                 return True
+            if not self._origin_up():
+                if not self.origin_down:
+                    log.warning("%s isn't answering; waiting for it before publishing", self.settings.origin)
+                self.origin_down = True
+                deadline = self._clock() + self.settings.settle_timeout
             self._sleep(3)
         return False
+
+    def _origin_recovered(self):
+        if self.origin_down:
+            log.info("%s is answering again", self.settings.origin)
+            self.origin_down = False
+
+    def _retry_later(self):
+        """Wait longer after each launch in a row that failed, to go easy on Cloudflare."""
+        delay = min(self.settings.retry_delay * 2 ** min(self.failed_launches, 30), self.settings.max_retry_delay)
+        self.failed_launches += 1
+        log.info("Next attempt in %.0f s", delay)
+        self._sleep(delay)
 
     def _log_output(self):
         for line in cloudflared.recent_output(self.process):
@@ -181,13 +207,18 @@ class Watchdog:
                 if self.process is not None:
                     log.error("cloudflared reported no address; trying again")
                     self._stop_process(log_output=True)
-                self._sleep(5)
+                self._retry_later()
                 return
             if not self._settle(self.host):
                 if not self.running:
                     return
-                log.warning("%s isn't answering yet; publishing anyway", self.host)
-            self.failures = 0
+                exited = self.process.poll() is not None
+                log.warning("%s %s; not publishing it", self.host,
+                            "went away before it answered" if exited else "never answered")
+                self._stop_process(log_output=exited)
+                self._retry_later()
+                return
+            self.failures = self.failed_launches = 0
         if self.host != self.published:
             self.published = self.host
             self.pending = self.publishers
@@ -200,9 +231,7 @@ class Watchdog:
             return
         if self._healthy(self.host):
             self.failures = 0
-            if self.origin_down:
-                log.info("%s is answering again", self.settings.origin)
-                self.origin_down = False
+            self._origin_recovered()
             return
         if not self._origin_up():
             # A fresh tunnel wouldn't help, and would cost a working address.

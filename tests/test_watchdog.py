@@ -126,11 +126,56 @@ def test_failed_publish_is_retried_on_the_next_pass():
     assert publisher.urls == ["https://one.trycloudflare.com"] * 2
 
 
-def test_publishes_even_if_the_new_host_is_slow_to_answer():
-    h = Harness(["slow.trycloudflare.com"])
-    h.health["slow.trycloudflare.com"] = False
+def test_a_host_that_never_answers_is_not_published():
+    h = Harness(["one.trycloudflare.com", "dead.trycloudflare.com", "two.trycloudflare.com"])
+    h.health["dead.trycloudflare.com"] = False
     h.watchdog.step()
-    assert h.publisher.urls == ["https://slow.trycloudflare.com"]
+    h.processes[0].code = 1
+    h.watchdog.step()
+    assert h.processes[1].terminated
+    assert h.publisher.urls == ["https://one.trycloudflare.com"]
+    h.watchdog.step()
+    assert h.publisher.urls == ["https://one.trycloudflare.com", "https://two.trycloudflare.com"]
+
+
+def test_a_slow_host_is_published_once_it_answers():
+    h = Harness(["slow.trycloudflare.com"])
+    h.watchdog._healthy = lambda host: h.now >= 6
+    h.watchdog.step()
+    assert h.publisher.urls == ["https://slow.trycloudflare.com"] and len(h.processes) == 1
+
+
+def test_a_new_tunnel_waits_for_an_app_that_is_down():
+    h = Harness(["one.trycloudflare.com"])
+    h.watchdog._healthy = h.watchdog._origin_up = lambda *args: h.now >= 1000  # far beyond settle_timeout
+    h.watchdog.step()
+    assert h.publisher.urls == ["https://one.trycloudflare.com"] and len(h.processes) == 1
+
+
+def test_cloudflared_dying_while_the_app_is_down_is_noticed():
+    h = Harness(["one.trycloudflare.com", "two.trycloudflare.com"])
+
+    def die(host):
+        h.processes[0].code = 1
+        return False
+
+    h.watchdog._healthy, h.origin_up = die, False
+    h.watchdog.step()
+    assert h.publisher.urls == [] and h.watchdog.process is None
+
+
+def test_failed_launches_back_off_and_reset_after_success():
+    h = Harness([])
+    delays = []
+    h.watchdog._launch = lambda: ""
+    h.watchdog._sleep = delays.append
+    for _ in range(8):
+        h.watchdog.step()
+    assert delays == [5, 10, 20, 40, 80, 160, 300, 300]
+    del h.watchdog._launch
+    h.hosts = ["one.trycloudflare.com"]
+    h.watchdog.step()
+    assert h.publisher.urls == ["https://one.trycloudflare.com"] and h.watchdog.failed_launches == 0
 
 
 def test_the_tunnel_is_kept_while_the_app_is_down():
