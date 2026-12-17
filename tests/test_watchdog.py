@@ -1,4 +1,9 @@
-from cfq_tunnel.watchdog import Settings, Watchdog
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from cfq_tunnel.watchdog import Settings, Watchdog, check_origin
 
 
 class FakeProcess:
@@ -40,13 +45,14 @@ class Harness:
         self.hosts = list(hosts)
         self.processes = []
         self.health = {}
+        self.origin_up = True
         self.now = 0.0
         self.publisher = publisher or Recorder()
         settings = Settings(origin="http://127.0.0.1:8000", failures=failures, interval=15,
                             startup_timeout=10, settle_timeout=10)
         self.watchdog = Watchdog(settings, [self.publisher], start=self.start, hostname=self.hostname,
-                                 healthy=lambda host: self.health.get(host, True), sleep=self.sleep,
-                                 clock=lambda: self.now)
+                                 healthy=lambda host: self.health.get(host, True),
+                                 origin_up=lambda: self.origin_up, sleep=self.sleep, clock=lambda: self.now)
 
     def start(self):
         process = FakeProcess(self.hosts.pop(0) if self.hosts else "")
@@ -123,3 +129,56 @@ def test_publishes_even_if_the_new_host_is_slow_to_answer():
     h.health["slow.trycloudflare.com"] = False
     h.watchdog.step()
     assert h.publisher.urls == ["https://slow.trycloudflare.com"]
+
+
+def test_the_tunnel_is_kept_while_the_app_is_down():
+    h = Harness(["one.trycloudflare.com", "two.trycloudflare.com"])
+    h.watchdog.step()
+    h.health["one.trycloudflare.com"] = False
+    h.origin_up = False
+    for _ in range(10):
+        h.watchdog.step()
+    assert len(h.processes) == 1 and not h.processes[0].terminated
+    h.health["one.trycloudflare.com"] = h.origin_up = True
+    h.watchdog.step()
+    assert h.publisher.urls == ["https://one.trycloudflare.com"]
+
+
+def test_a_dead_tunnel_is_replaced_once_the_app_is_back():
+    h = Harness(["one.trycloudflare.com", "two.trycloudflare.com"])
+    h.watchdog.step()
+    h.health["one.trycloudflare.com"] = h.origin_up = False
+    for _ in range(5):
+        h.watchdog.step()
+    h.origin_up = True
+    for _ in range(4):
+        h.watchdog.step()
+    assert h.publisher.urls[-1] == "https://two.trycloudflare.com"
+
+
+@pytest.mark.parametrize("code, up", [(200, True), (302, True), (404, True), (500, False), (502, False)])
+def test_check_origin(code, up, monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")  # must not be used
+    paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            self.send_response(code)
+            self.send_header("Location", "http://127.0.0.1:9/")  # must not be followed
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        assert check_origin(f"http://127.0.0.1:{httpd.server_port}/", "/health") is up
+        assert paths == ["/health"]
+    finally:
+        httpd.shutdown()
+
+
+def test_check_origin_when_nothing_listens():
+    assert check_origin("http://127.0.0.1:9", "/") is False

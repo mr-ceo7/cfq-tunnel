@@ -44,7 +44,8 @@ A named tunnel fixes the address but needs a domain on Cloudflare's DNS. cfq-tun
 3. Waits until the new hostname actually answers (fresh hostnames take a few seconds to resolve).
 4. Publishes `https://<host>.trycloudflare.com` to every configured target. A failed publish is retried on the next pass.
 5. Every 15 seconds, requests your health path through the tunnel. Anything below 500 counts as up; Cloudflare answers 502/530 when the tunnel is gone.
-6. After 3 failures in a row, or when `cloudflared` exits, stops it and goes back to step 1.
+6. When a check fails, requests the same path from your service directly. If the service itself is down, the tunnel and its address are kept until it is back.
+7. After 3 failures in a row with the service up, or when `cloudflared` exits, stops it and goes back to step 1.
 
 On SIGTERM or Ctrl-C it stops its `cloudflared` before exiting.
 

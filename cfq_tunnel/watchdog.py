@@ -3,10 +3,13 @@ The supervisor: run cloudflared, check the origin through the tunnel, start a fr
 repeated failures, and publish every new address.
 """
 
+import http.client
 import logging
 import socket
+import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -46,18 +49,50 @@ def check(url, timeout=10):
             return response.status < 500
     except urllib.error.HTTPError as exc:
         return exc.code < 500
-    except OSError:
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def check_origin(origin, health_path, timeout=10):
+    """
+    Ask the origin directly, to tell "the app is down" from "the tunnel is down".
+
+    Like cloudflared, this talks to the machine itself: no proxy, and no redirects followed (they may lead
+    back through the tunnel). Certificates aren't verified, as local ones are often self-signed and an
+    origin wrongly reported as down would keep a dead tunnel.
+    """
+    parts = urllib.parse.urlsplit(origin)
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect,
+                                         urllib.request.HTTPSHandler(context=context))
+    request = urllib.request.Request(f"{parts.scheme}://{parts.netloc}{health_path}",
+                                     headers={"User-Agent": "cfq-tunnel"})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status < 500
+    except urllib.error.HTTPError as exc:
+        return exc.code < 500
+    except (OSError, http.client.HTTPException):
         return False
 
 
 class Watchdog:
-    def __init__(self, settings, publishers, *, start=None, hostname=None, healthy=None, sleep=None, clock=None):
+    def __init__(self, settings, publishers, *, start=None, hostname=None, healthy=None, origin_up=None, sleep=None,
+                 clock=None):
         self.settings = settings
         self.publishers = list(publishers)
         binary = cloudflared.find_binary(settings.binary)
         self._start = start or (lambda: cloudflared.start(binary, settings.origin, settings.metrics, settings.extra_args))
         self._hostname = hostname or (lambda: cloudflared.hostname(settings.metrics))
         self._healthy = healthy or (lambda host: check(f"https://{host}{settings.health_path}"))
+        self._origin_up = origin_up or (lambda: check_origin(settings.origin, settings.health_path))
         self._sleep = sleep or time.sleep
         self._clock = clock or time.monotonic
         self.running = True
@@ -66,6 +101,7 @@ class Watchdog:
         self.published = ""
         self.restarts = 0
         self.failures = 0
+        self.origin_down = False
 
     # -- one tunnel's life ------------------------------------------------------------------
     def _launch(self):
@@ -131,7 +167,18 @@ class Watchdog:
             return
         if self._healthy(self.host):
             self.failures = 0
+            if self.origin_down:
+                log.info("%s is answering again", self.settings.origin)
+                self.origin_down = False
             return
+        if not self._origin_up():
+            # A fresh tunnel wouldn't help, and would cost a working address.
+            if not self.origin_down:
+                log.warning("%s isn't answering; keeping the tunnel at %s", self.settings.origin, self.host)
+            self.origin_down = True
+            self.failures = 0
+            return
+        self.origin_down = False
         self.failures += 1
         log.warning("Health check through %s failed (%s/%s)", self.host, self.failures, self.settings.failures)
         if self.failures >= self.settings.failures:
