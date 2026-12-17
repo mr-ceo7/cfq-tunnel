@@ -69,8 +69,8 @@ class File:
 
     name = "file"
 
-    def __init__(self, path):
-        self.path = os.path.expanduser(path)
+    def __init__(self, path, mode=0o644):
+        self.path, self.mode = os.path.expanduser(path), mode
 
     def publish(self, url):
         directory = os.path.dirname(os.path.abspath(self.path))
@@ -78,6 +78,7 @@ class File:
             os.makedirs(directory, exist_ok=True)
             with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as handle:
                 handle.write(url + "\n")
+            os.chmod(handle.name, self.mode)  # temp files start as 0600, unreadable to other users
             os.replace(handle.name, self.path)
             return True
         except OSError as exc:

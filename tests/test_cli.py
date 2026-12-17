@@ -82,3 +82,9 @@ def test_http_subcommand_dispatch(monkeypatch):
     cli.main(["http", "http://localhost:8080"])
     assert recorded_settings[-1].origin == "http://localhost:8080"
 
+def test_file_mode_option():
+    args = parse("--url", "http://x", "--write-file", "/tmp/u", "--file-mode", "0640")
+    assert cli.build_publishers(args)[0].mode == 0o640
+    for bad in ("rw", "999", "7777"):
+        with pytest.raises(SystemExit):
+            parse("--url", "http://x", "--file-mode", bad)

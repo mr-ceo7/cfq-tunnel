@@ -24,6 +24,17 @@ def normalize_target_url(target: str) -> str:
     return target
 
 
+def file_mode(text):
+    """An octal permission such as 0644 or 640."""
+    try:
+        mode = int(text, 8)
+    except ValueError:
+        mode = -1
+    if not 0 <= mode <= 0o777:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an octal mode such as 0644")
+    return mode
+
+
 def _env(name):
     return os.environ.get(name, "") if name else ""
 
@@ -36,7 +47,7 @@ def build_publishers(args):
     for endpoint in args.webhook or []:
         publishers.append(Webhook(endpoint, _env(args.webhook_token_env)))
     for path in args.write_file or []:
-        publishers.append(File(path))
+        publishers.append(File(path, args.file_mode))
     for command in args.on_change or []:
         publishers.append(Command(command))
     return publishers
@@ -67,6 +78,8 @@ def add_run_arguments(parser, url_required=True):
     pub.add_argument("--webhook-token-env", default="CFQ_WEBHOOK_TOKEN",
                      help="environment variable with a bearer token for webhooks (default: CFQ_WEBHOOK_TOKEN)")
     pub.add_argument("--write-file", action="append", metavar="PATH", help="write the URL to this file (repeatable)")
+    pub.add_argument("--file-mode", type=file_mode, default=0o644, metavar="MODE",
+                     help="permissions of the files written by --write-file (default: 0644)")
     pub.add_argument("--on-change", action="append", metavar="CMD",
                      help="shell command run with $CFQ_URL / $CFQ_HOSTNAME / {url} (repeatable)")
 

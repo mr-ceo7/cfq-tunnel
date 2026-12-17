@@ -170,7 +170,7 @@ POSTs `{"url": "https://<host>.trycloudflare.com", "hostname": "<host>.trycloudf
 cfq-tunnel run --url http://127.0.0.1:8000 --write-file /run/my-app/url
 ```
 
-Writes the URL and a newline, atomically (write to a temp file, then rename).
+Writes the URL and a newline, atomically (write to a temp file, then rename). Files are readable by every user (`0644`); pass `--file-mode 0600` to change that.
 
 ### Shell hook
 
