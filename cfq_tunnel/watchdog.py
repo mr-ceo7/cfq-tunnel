@@ -93,7 +93,7 @@ class Watchdog:
         self._hostname = hostname or (lambda: cloudflared.hostname(settings.metrics))
         self._healthy = healthy or (lambda host: check(f"https://{host}{settings.health_path}"))
         self._origin_up = origin_up or (lambda: check_origin(settings.origin, settings.health_path))
-        self._sleep = sleep or time.sleep
+        self._sleep = sleep or self._pause
         self._clock = clock or time.monotonic
         self.running = True
         self.process = None
@@ -103,6 +103,15 @@ class Watchdog:
         self.restarts = 0
         self.failures = 0
         self.origin_down = False
+
+    def _pause(self, seconds):
+        """Sleep in short slices: time.sleep() resumes after a signal, which would delay stop()."""
+        deadline = time.monotonic() + seconds
+        while self.running:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(left, 0.2))
 
     # -- one tunnel's life ------------------------------------------------------------------
     def _launch(self):
@@ -153,12 +162,16 @@ class Watchdog:
                 log.warning("cloudflared exited with %s", self.process.poll())
                 self.restarts += 1
             self.host = self._launch()
+            if not self.running:
+                return
             if not self.host:
                 log.error("cloudflared reported no address; trying again")
                 self._stop_process()
                 self._sleep(5)
                 return
             if not self._settle(self.host):
+                if not self.running:
+                    return
                 log.warning("%s isn't answering yet; publishing anyway", self.host)
             self.failures = 0
         if self.host != self.published:

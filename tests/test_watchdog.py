@@ -1,4 +1,5 @@
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -198,3 +199,26 @@ def test_only_the_failed_publisher_is_retried_even_when_names_match():
     h.processes[0].code = 1
     h.watchdog.step()
     assert broken.urls[-1] == working.urls[-1] == "https://two.trycloudflare.com"
+
+
+def test_stop_interrupts_the_wait_between_checks():
+    process = FakeProcess("one.trycloudflare.com")
+    watchdog = Watchdog(Settings(origin="http://x", interval=30), [], start=lambda: process,
+                        hostname=lambda: process.host, healthy=lambda host: True)
+    threading.Timer(0.3, watchdog.stop).start()
+    started = time.monotonic()
+    watchdog.run()
+    assert time.monotonic() - started < 3
+    assert process.terminated
+
+
+def test_stopping_while_a_tunnel_settles_publishes_nothing():
+    h = Harness(["one.trycloudflare.com"])
+
+    def stop_and_fail(host):
+        h.watchdog.stop()
+        return False
+
+    h.watchdog._healthy = stop_and_fail
+    h.watchdog.run()
+    assert h.publisher.urls == [] and h.processes[0].terminated
