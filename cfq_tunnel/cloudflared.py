@@ -4,7 +4,15 @@ import json
 import shutil
 import socket
 import subprocess
+import threading
 import urllib.request
+from collections import deque
+
+DOWNLOADS = "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
+
+
+class CannotRun(Exception):
+    """The cloudflared binary is missing or not executable."""
 
 
 class PortInUse(Exception):
@@ -31,7 +39,34 @@ def start(binary, origin, metrics, extra_args=()):
         # It may be another tunnel's cloudflared, whose hostname would be taken for ours.
         raise PortInUse(f"Metrics address {metrics} is already in use; give this tunnel its own with --metrics")
     command = [binary, "tunnel", "--no-autoupdate", "--metrics", metrics, *extra_args, "--url", origin]
-    return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                   text=True, encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise CannotRun(f"can't run cloudflared ({binary}): {exc.strerror}. Install it from {DOWNLOADS} "
+                        "or pass --cloudflared PATH") from exc
+    # Read continuously: cloudflared would block on a full pipe.
+    process.recent = deque(maxlen=5)
+    process.reader = threading.Thread(target=_keep_recent, args=(process.stderr, process.recent), daemon=True)
+    process.reader.start()
+    return process
+
+
+def _keep_recent(stream, recent):
+    with stream:
+        for line in stream:
+            if line.strip():
+                recent.append(line.strip())
+
+
+def recent_output(process):
+    """The last few lines cloudflared logged, oldest first."""
+    reader = getattr(process, "reader", None)
+    if reader is None:
+        return []
+    if process.poll() is not None:
+        reader.join(1)  # let it read what was written just before the exit
+    return list(process.recent)
 
 
 def hostname(metrics, timeout=3):

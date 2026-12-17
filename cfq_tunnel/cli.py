@@ -107,7 +107,10 @@ def cmd_run(args):
     watchdog = Watchdog(settings, publishers)
     signal.signal(signal.SIGTERM, watchdog.stop)
     signal.signal(signal.SIGINT, watchdog.stop)
-    watchdog.run()
+    try:
+        watchdog.run()
+    except cloudflared.CannotRun as exc:
+        sys.exit(f"cfq-tunnel: {exc}")
 
 
 def cmd_status(args):

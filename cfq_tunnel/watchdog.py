@@ -138,13 +138,20 @@ class Watchdog:
             self._sleep(3)
         return False
 
-    def _stop_process(self):
+    def _log_output(self):
+        for line in cloudflared.recent_output(self.process):
+            log.warning("cloudflared: %s", line)
+
+    def _stop_process(self, log_output=False):
         if self.process and self.process.poll() is None:
             self.process.terminate()
             try:
                 self.process.wait(10)
             except Exception:  # noqa: BLE001 - a stuck cloudflared just gets killed
                 self.process.kill()
+                self.process.wait()
+        if log_output and self.process:
+            self._log_output()
         self.process = None
 
     def _publish(self, host, publishers):
@@ -164,13 +171,16 @@ class Watchdog:
         if self.process is None or self.process.poll() is not None:
             if self.process is not None:
                 log.warning("cloudflared exited with %s", self.process.poll())
+                self._log_output()
+                self.process = None
                 self.restarts += 1
             self.host = self._launch()
             if not self.running:
                 return
             if not self.host:
-                log.error("cloudflared reported no address; trying again")
-                self._stop_process()
+                if self.process is not None:
+                    log.error("cloudflared reported no address; trying again")
+                    self._stop_process(log_output=True)
                 self._sleep(5)
                 return
             if not self._settle(self.host):
