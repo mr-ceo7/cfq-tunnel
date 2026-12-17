@@ -64,6 +64,8 @@ def add_run_arguments(parser, url_required=True):
     parser.add_argument("--health-path", default="/", help="path checked through the tunnel (default: /)")
     parser.add_argument("--interval", type=float, default=15, help="seconds between health checks (default: 15)")
     parser.add_argument("--failures", type=int, default=3, help="failed checks before a fresh tunnel (default: 3)")
+    parser.add_argument("--settle-timeout", type=float, default=1800, metavar="SECONDS",
+                        help="how long a new address may take to answer before trying another tunnel (default: 1800)")
     parser.add_argument("--metrics", default=DEFAULT_METRICS,
                         help=f"cloudflared metrics address; unique per tunnel (default: {DEFAULT_METRICS})")
     parser.add_argument("--cloudflared", default="", help="path to cloudflared (default: from PATH)")
@@ -103,7 +105,8 @@ def cmd_run(args):
     except ValueError as exc:
         sys.exit(f"cfq-tunnel: {exc}")
     settings = Settings(origin=origin_url, health_path=args.health_path, interval=args.interval,
-                        failures=args.failures, metrics=args.metrics, binary=args.cloudflared)
+                        failures=args.failures, metrics=args.metrics, binary=args.cloudflared,
+                        settle_timeout=args.settle_timeout)
     watchdog = Watchdog(settings, publishers)
     signal.signal(signal.SIGTERM, watchdog.stop)
     signal.signal(signal.SIGINT, watchdog.stop)

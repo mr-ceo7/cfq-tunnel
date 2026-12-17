@@ -267,3 +267,13 @@ def test_stopping_while_a_tunnel_settles_publishes_nothing():
     h.watchdog._healthy = stop_and_fail
     h.watchdog.run()
     assert h.publisher.urls == [] and h.processes[0].terminated
+
+
+def test_a_hostname_that_takes_many_minutes_is_not_thrown_away(caplog):
+    caplog.set_level("INFO")
+    h = Harness(["slow.trycloudflare.com", "other.trycloudflare.com"])
+    h.watchdog.settings.settle_timeout = Settings(origin="http://x").settle_timeout
+    h.watchdog._healthy = lambda host: h.now >= 17 * 60
+    h.watchdog.step()
+    assert h.publisher.urls == ["https://slow.trycloudflare.com"] and len(h.processes) == 1
+    assert caplog.text.count("can take several minutes") == 1

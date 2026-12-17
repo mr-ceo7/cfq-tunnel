@@ -109,3 +109,11 @@ def test_systemd_refuses_options_that_would_not_run(options, capsys):
         cli.main(["systemd", "--", *options])
     assert exc.value.code not in (0, None)
     assert capsys.readouterr().out == ""
+
+
+def test_settle_timeout_reaches_the_watchdog(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli.Watchdog, "run", lambda self: seen.append(self.settings.settle_timeout))
+    cli.main(["http", "3000"])
+    cli.main(["http", "3000", "--settle-timeout", "90"])
+    assert seen == [1800, 90]

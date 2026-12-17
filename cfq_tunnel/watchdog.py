@@ -27,9 +27,10 @@ class Settings:
     metrics: str = "127.0.0.1:20242"  # cloudflared metrics address (each tunnel on a machine needs its own)
     binary: str = ""
     startup_timeout: float = 60.0     # how long cloudflared may take to report an address
-    # How long a new hostname may take to start answering. Resolvers may cache "no such name" for 60 s, so this
-    # has to leave room for at least one fresh lookup after an early check.
-    settle_timeout: float = 150.0
+    # How long a new hostname may take to start answering. Usually seconds, but Cloudflare has been seen taking
+    # over 15 minutes to create the DNS record (cloudflare/cloudflared#1835). Giving up early only starts that
+    # wait again with another hostname.
+    settle_timeout: float = 1800.0
     retry_delay: float = 5.0          # wait after a failed launch; doubles each time in a row...
     max_retry_delay: float = 300.0    # ...up to this
     extra_args: list = field(default_factory=list)
@@ -139,7 +140,9 @@ class Watchdog:
         Wait for a brand-new hostname to answer before publishing it. While the origin itself is down the
         hostname can't prove itself, so that time doesn't count.
         """
-        deadline = self._clock() + self.settings.settle_timeout
+        started = self._clock()
+        deadline = started + self.settings.settle_timeout
+        slow = False
         while self.running and self.process.poll() is None and self._clock() < deadline:
             if self._healthy(host):
                 self._origin_recovered()
@@ -149,6 +152,10 @@ class Watchdog:
                     log.warning("%s isn't answering; waiting for it before publishing", self.settings.origin)
                 self.origin_down = True
                 deadline = self._clock() + self.settings.settle_timeout
+            elif not slow and self._clock() - started >= 60:
+                slow = True
+                log.info("%s isn't answering yet; Cloudflare can take several minutes to set up a new hostname. "
+                         "Waiting up to %.0f min", host, (deadline - started) / 60)
             self._sleep(3)
         return False
 
