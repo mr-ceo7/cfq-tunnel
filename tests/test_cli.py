@@ -88,3 +88,24 @@ def test_file_mode_option():
     for bad in ("rw", "999", "7777"):
         with pytest.raises(SystemExit):
             parse("--url", "http://x", "--file-mode", bad)
+
+
+@pytest.mark.parametrize("options, command", [
+    (["--url=http://127.0.0.1:8000"], "run --url=http://127.0.0.1:8000"),
+    (["8000", "--ipv4"], "http 8000 --ipv4"),
+    (["localhost:8000"], "http localhost:8000"),
+    (["http", "8000"], "http 8000"),
+    (["run", "--url", "8000"], "run --url 8000"),
+])
+def test_systemd_accepts_every_way_to_name_the_origin(options, command, capsys):
+    cli.main(["systemd", "--", *options])
+    assert f"cfq-tunnel {command}\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("options", [["--failures", "3"], ["http"], ["http", "--failures", "3"], ["status"],
+                                     ["--url", "http://x", "--no-such-option"]])
+def test_systemd_refuses_options_that_would_not_run(options, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["systemd", "--", *options])
+    assert exc.value.code not in (0, None)
+    assert capsys.readouterr().out == ""

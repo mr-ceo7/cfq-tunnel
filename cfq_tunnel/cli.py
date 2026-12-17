@@ -123,19 +123,18 @@ def cmd_status(args):
 
 
 def cmd_systemd(args, run_args):
-    has_valid_target = any(
-        arg == "--url" or arg == "http" or arg.isdigit() for arg in run_args
-    )
-    if not run_args or not has_valid_target:
+    if not run_args:
         sys.exit("cfq-tunnel systemd: pass the run options after --, e.g. cfq-tunnel systemd -- --url http://127.0.0.1:8000")
     executable = os.path.abspath(sys.argv[0]) if os.path.basename(sys.argv[0]).startswith("cfq-tunnel") else "cfq-tunnel"
 
-    cmd_parts = list(run_args)
-    if cmd_parts[0] != "run" and cmd_parts[0] != "http":
-        if cmd_parts[0].isdigit():
-            cmd_parts = ["http"] + cmd_parts
-        else:
-            cmd_parts = ["run"] + cmd_parts
+    cmd_parts = expand_shorthand(run_args)
+    if cmd_parts[0].startswith("-"):
+        cmd_parts = ["run"] + cmd_parts
+    parsed = build_parser().parse_args(cmd_parts)  # exits with an explanation when the options are wrong
+    if parsed.command not in ("run", "http"):
+        sys.exit(f"cfq-tunnel systemd: a unit can only run 'run' or 'http', not '{parsed.command}'")
+    if not (parsed.url or getattr(parsed, "port_or_url", "")):
+        sys.exit("cfq-tunnel systemd: specify a port or URL to tunnel, e.g. cfq-tunnel systemd -- http 8000")
 
     lines = [
         "[Unit]",
@@ -159,23 +158,19 @@ def cmd_systemd(args, run_args):
     print("\n".join(lines))
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    run_args = []
-    if "--" in argv:
-        index = argv.index("--")
-        argv, run_args = argv[:index], argv[index + 1:]
+def expand_shorthand(argv):
+    """`3000` or a URL as the first argument means `http 3000`."""
+    if argv and (argv[0].isdigit() or argv[0].startswith(("http://", "https://", "localhost:"))):
+        return ["http"] + list(argv)
+    return list(argv)
 
-    # Convenience shorthand: if first arg is a number or URL, automatically prepend "http"
-    if argv and argv[0] not in ("run", "status", "systemd", "http", "-h", "--help", "-v", "--version"):
-        if argv[0].isdigit() or argv[0].startswith(("http://", "https://", "localhost:")):
-            argv = ["http"] + argv
 
+def build_parser():
     parser = argparse.ArgumentParser(prog="cfq-tunnel",
                                      description="Keep a Cloudflare quick tunnel alive and publish its address.")
     parser.add_argument("--version", action="version", version=f"cfq-tunnel {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
-    
+
     # "http" shorthand command: e.g. cfq-tunnel http 3000
     http_parser = sub.add_parser("http", help="run a quick tunnel to a local port or URL (e.g. cfq-tunnel http 3000)")
     add_run_arguments(http_parser, url_required=False)
@@ -189,7 +184,17 @@ def main(argv=None):
     unit.add_argument("--name", default="cfq-tunnel")
     unit.add_argument("--user", default=os.environ.get("USER", "root"))
     unit.add_argument("--env-file", default="", help="EnvironmentFile for tokens (VERCEL_TOKEN, ...)")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    run_args = []
+    if "--" in argv:
+        index = argv.index("--")
+        argv, run_args = argv[:index], argv[index + 1:]
+
+    args = build_parser().parse_args(expand_shorthand(argv))
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
     if args.command in ("run", "http"):
