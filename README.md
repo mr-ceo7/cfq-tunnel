@@ -212,7 +212,7 @@ These all happened in production.
 - **Your 502s become Cloudflare's 502 page.** When your service itself answers 502, Cloudflare replaces the body with its own HTML error page and your JSON error message is lost. Use 422 or 503 for upstream failures.
 - **Fresh hostnames don't resolve straight away.** The first health check against a brand-new hostname can fail for a few seconds. cfq-tunnel waits up to 60 seconds for it to answer before publishing and needs 3 failures in a row before giving up on a tunnel.
 - **IPv6 on home networks.** Some networks resolve the tunnel over IPv6 but can't route it, which makes a healthy tunnel look dead. `--ipv4` keeps the health checks on IPv4.
-- **Two tunnels, one metrics port.** Each `cloudflared` on a machine needs its own `--metrics` port, or cfq-tunnel reads the other tunnel's hostname.
+- **Two tunnels, one metrics port.** Each `cloudflared` on a machine needs its own `--metrics` port, because that is where cfq-tunnel reads the hostname. If the port is taken, cfq-tunnel logs an error and keeps trying instead of publishing the other tunnel's address.
 - **Quick tunnels are best-effort.** Cloudflare describes them as intended for testing and development, with no uptime guarantee and some [limitations](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). When you have a domain on Cloudflare, a named tunnel gives you a fixed address and you won't need this.
 
 ## Development & Testing

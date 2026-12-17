@@ -116,7 +116,11 @@ class Watchdog:
     # -- one tunnel's life ------------------------------------------------------------------
     def _launch(self):
         log.info("Starting a quick tunnel to %s", self.settings.origin)
-        self.process = self._start()
+        try:
+            self.process = self._start()
+        except cloudflared.PortInUse as exc:
+            log.error("%s", exc)
+            return ""
         deadline = self._clock() + self.settings.startup_timeout
         while self.running and self._clock() < deadline and self.process.poll() is None:
             host = self._hostname()
