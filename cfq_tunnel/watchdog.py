@@ -99,6 +99,7 @@ class Watchdog:
         self.process = None
         self.host = ""
         self.published = ""
+        self.pending = []  # publishers that still need the current address
         self.restarts = 0
         self.failures = 0
         self.origin_down = False
@@ -133,16 +134,16 @@ class Watchdog:
                 self.process.kill()
         self.process = None
 
-    def _publish(self, host):
+    def _publish(self, host, publishers):
+        """Publish to each of `publishers`; returns the ones that failed."""
         url = f"https://{host}"
-        results = {p.name: p.publish(url) for p in self.publishers}
-        if not self.publishers:
-            log.info("Tunnel address: %s (no publishers configured)", url)
-        elif all(results.values()):
-            log.info("Published %s to %s", url, ", ".join(results))
-        else:
-            log.warning("Published %s; failed: %s (will retry)", url, ", ".join(k for k, ok in results.items() if not ok))
-        return all(results.values())
+        failed = [p for p in publishers if not p.publish(url)]
+        done = [p.name for p in publishers if p not in failed]
+        if done:
+            log.info("Published %s to %s", url, ", ".join(done))
+        if failed:
+            log.warning("Couldn't publish %s to %s (will retry)", url, ", ".join(p.name for p in failed))
+        return failed
 
     # -- the loop ---------------------------------------------------------------------------
     def step(self):
@@ -160,8 +161,13 @@ class Watchdog:
             if not self._settle(self.host):
                 log.warning("%s isn't answering yet; publishing anyway", self.host)
             self.failures = 0
-        if self.host != self.published and self._publish(self.host):
+        if self.host != self.published:
             self.published = self.host
+            self.pending = self.publishers
+            if not self.publishers:
+                log.info("Tunnel address: https://%s (no publishers configured)", self.host)
+        if self.pending:
+            self.pending = self._publish(self.host, self.pending)
         self._sleep(self.settings.interval)
         if not self.running:
             return

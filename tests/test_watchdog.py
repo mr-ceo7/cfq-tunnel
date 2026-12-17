@@ -41,16 +41,17 @@ class Recorder:
 class Harness:
     """Drives a Watchdog with fake cloudflared processes, health and time."""
 
-    def __init__(self, hosts, publisher=None, failures=3):
+    def __init__(self, hosts, publisher=None, failures=3, more_publishers=()):
         self.hosts = list(hosts)
         self.processes = []
         self.health = {}
         self.origin_up = True
         self.now = 0.0
         self.publisher = publisher or Recorder()
+        publishers = [self.publisher, *more_publishers]
         settings = Settings(origin="http://127.0.0.1:8000", failures=failures, interval=15,
                             startup_timeout=10, settle_timeout=10)
-        self.watchdog = Watchdog(settings, [self.publisher], start=self.start, hostname=self.hostname,
+        self.watchdog = Watchdog(settings, publishers, start=self.start, hostname=self.hostname,
                                  healthy=lambda host: self.health.get(host, True),
                                  origin_up=lambda: self.origin_up, sleep=self.sleep, clock=lambda: self.now)
 
@@ -182,3 +183,18 @@ def test_check_origin(code, up, monkeypatch):
 
 def test_check_origin_when_nothing_listens():
     assert check_origin("http://127.0.0.1:9", "/") is False
+
+
+def test_only_the_failed_publisher_is_retried_even_when_names_match():
+    broken, working = Recorder(ok=False), Recorder()
+    h = Harness(["one.trycloudflare.com", "two.trycloudflare.com"], publisher=broken, more_publishers=[working])
+    for _ in range(3):
+        h.watchdog.step()
+    assert len(broken.urls) == 3 and len(working.urls) == 1
+    broken.ok = True
+    h.watchdog.step()
+    h.watchdog.step()
+    assert len(broken.urls) == 4 and len(working.urls) == 1
+    h.processes[0].code = 1
+    h.watchdog.step()
+    assert broken.urls[-1] == working.urls[-1] == "https://two.trycloudflare.com"
