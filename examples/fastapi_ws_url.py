@@ -1,33 +1,32 @@
 """
 A Vercel proxy can't carry WebSockets, so browsers must open them on the tunnel's own address.
-The backend can read that address from cloudflared's metrics endpoint and hand it to the browser,
+The backend can read that address from the file cfq-tunnel keeps up to date and hand it to the browser,
 e.g. alongside a short-lived ticket, so the frontend never needs rebuilding when the tunnel moves.
 
-    pip install fastapi httpx
+    cfq-tunnel http 8000 --write-file /run/my-app/tunnel-url
+    pip install fastapi
+
+Read the file rather than cloudflared's metrics endpoint: with --standby there are two tunnels, and only
+cfq-tunnel knows which one is the active one.
 """
 
-import time
+import os
 
-import httpx
 from fastapi import FastAPI
 
-METRICS = "http://127.0.0.1:20242"  # the --metrics address cfq-tunnel was started with
+URL_FILE = os.environ.get("TUNNEL_URL_FILE", "/run/my-app/tunnel-url")  # the --write-file path
 app = FastAPI()
-_cache = {"url": "", "at": 0.0}
 
 
-async def tunnel_url() -> str:
-    if time.monotonic() - _cache["at"] > 10:
-        try:
-            async with httpx.AsyncClient(timeout=2) as client:
-                host = (await client.get(f"{METRICS}/quicktunnel")).json().get("hostname")
-            _cache.update(url=f"https://{host}" if host else "", at=time.monotonic())
-        except (httpx.HTTPError, ValueError):
-            pass
-    return _cache["url"]
+def tunnel_url() -> str:
+    try:
+        with open(URL_FILE) as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
 
 
 @app.get("/api/ws-address")
 async def ws_address():
-    base = await tunnel_url()
+    base = tunnel_url()
     return {"ws_url": base.replace("https://", "wss://", 1) if base else ""}
