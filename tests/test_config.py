@@ -131,3 +131,12 @@ def test_find(tmp_path, monkeypatch):
 def test_a_missing_file_is_explained(tmp_path):
     with pytest.raises(config.ConfigError, match="can't read"):
         config.load(str(tmp_path / "nope.toml"))
+
+
+def test_the_example_config_is_valid(monkeypatch):
+    import os
+    monkeypatch.setenv("VERCEL_TOKEN", "tok")
+    example = os.path.join(os.path.dirname(__file__), "..", "examples", "cfq-tunnel.toml")
+    loaded = config.load(example, cli.config_check)
+    assert list(loaded.tunnels) == ["api", "admin"]
+    assert loaded.tunnels["admin"]["standby"] is False and loaded.tunnels["api"]["standby"] is True

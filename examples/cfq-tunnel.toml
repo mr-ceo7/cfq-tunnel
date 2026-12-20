@@ -1,0 +1,32 @@
+# Several tunnels for `cfq-tunnel up`. Every option of `cfq-tunnel run` can be used, written with
+# underscores: --health-path /health becomes health_path = "/health".
+#
+#   cfq-tunnel up -c cfq-tunnel.toml        run them all
+#   cfq-tunnel list                         names and current addresses
+#   cfq-tunnel logs api -f                  follow one tunnel's log
+#   cfq-tunnel reload                       apply edits; only changed tunnels get a new address
+
+# Optional. Where state and log files go (default: a directory per config file under ~/.local/state/cfq-tunnel),
+# and where metrics ports start (each tunnel takes two in a row).
+# state_dir = "/var/lib/cfq-tunnel"
+# log_dir = "/var/log/cfq-tunnel"
+# metrics_base = 20242
+# ipv4 = true
+
+[defaults]                      # for every tunnel, unless the tunnel sets its own
+standby = true
+interval = 15
+
+[tunnels.api]
+port = 8000
+health_path = "/health"
+edge_config = "ecfg_xxxxxxxx"   # the token still comes from the environment: VERCEL_TOKEN
+vercel_team = "team_xxxxxxxx"
+edge_config_key = "api_origin"
+write_file = "/run/my-app/api-url"
+
+[tunnels.admin]
+url = "http://127.0.0.1:9000"
+standby = false                 # not worth a second tunnel
+webhook = ["https://example.com/tunnel-address"]
+on_change = "systemctl reload my-admin"
