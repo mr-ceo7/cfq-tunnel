@@ -5,6 +5,7 @@ repeated failures, and publish every new address.
 
 import http.client
 import logging
+import os
 import socket
 import ssl
 import time
@@ -13,7 +14,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-from cfq_tunnel import cloudflared
+from cfq_tunnel import cloudflared, state
 
 log = logging.getLogger("cfq-tunnel")
 
@@ -34,6 +35,7 @@ class Settings:
     retry_delay: float = 5.0          # wait after a failed launch; doubles each time in a row...
     max_retry_delay: float = 300.0    # ...up to this
     standby_metrics: str = ""         # metrics address of a second, standby tunnel; "" for none
+    state_file: str = ""              # where the active address is recorded for `status`; "" for nowhere
     extra_args: list = field(default_factory=list)
 
 
@@ -229,6 +231,7 @@ class Watchdog:
         self.metrics = settings.metrics
         self.standby = Standby(self, settings.standby_metrics) if settings.standby_metrics else None
         self.published_standby = None  # standby address the publishers were last given; None without a standby
+        self.recorded = None           # what the state file says
 
     def _pause(self, seconds):
         """Sleep in short slices: time.sleep() resumes after a signal, which would delay stop()."""
@@ -304,6 +307,24 @@ class Watchdog:
             self._log_output()
         self.process = None
 
+    def _record(self, standby_url):
+        """Keep the state file in step with the tunnels. A file that can't be written only costs `status`."""
+        if not self.settings.state_file:
+            return
+        record = {"url": f"https://{self.host}", "hostname": self.host, "metrics": self.metrics,
+                  "standby_url": standby_url or "", "standby_metrics": self.standby.metrics if self.standby else "",
+                  "pid": os.getpid()}
+        if record == self.recorded:
+            return
+        try:
+            state.write(self.settings.state_file, record)
+        except OSError as exc:
+            if self.recorded is not False:
+                log.warning("Couldn't write the state file %s: %s", self.settings.state_file, exc)
+            self.recorded = False
+            return
+        self.recorded = record
+
     def _adopt_standby(self):
         """Make the standby the active tunnel. True if it was already answering, None if there is none to take."""
         taken = self.standby.take() if self.standby else None
@@ -372,6 +393,7 @@ class Watchdog:
         elif standby_url != self.published_standby:
             self.pending += [p for p in self.publishers if getattr(p, "uses_standby", False) and p not in self.pending]
         self.published_standby = standby_url
+        self._record(standby_url)
         if self.pending:
             self.pending = self._publish(self.host, standby_url, self.pending)
         self._sleep(self.settings.interval)
@@ -403,6 +425,8 @@ class Watchdog:
             self._stop_process()
             if self.standby:
                 self.standby.stop()
+            if self.recorded:  # only a file this run wrote
+                state.remove(self.settings.state_file)
 
     def stop(self, *_):
         self.running = False
