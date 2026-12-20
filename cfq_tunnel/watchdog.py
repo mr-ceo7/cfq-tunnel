@@ -32,6 +32,9 @@ class Settings:
     # over 15 minutes to create the DNS record (cloudflare/cloudflared#1835). Giving up early only starts that
     # wait again with another hostname.
     settle_timeout: float = 1800.0
+    # Successful checks in a row before a new address counts as answering. While its DNS record is still
+    # spreading, a hostname can answer one client and fail the next.
+    settle_checks: int = 3
     retry_delay: float = 5.0          # wait after a failed launch; doubles each time in a row...
     max_retry_delay: float = 300.0    # ...up to this
     standby_metrics: str = ""         # metrics address of a second, standby tunnel; "" for none
@@ -114,7 +117,8 @@ class Standby:
         self.metrics = metrics
         self.process = None
         self.host = ""
-        self.ready = False        # the address has answered
+        self.ready = False        # the address has answered, settle_checks times in a row
+        self.answered = 0
         self.failures = 0
         self.deadline = 0.0       # for the current stage: reporting an address, then answering
         self.retry_at = 0.0
@@ -155,11 +159,16 @@ class Standby:
                 return
             self.deadline = now + w.settings.settle_timeout
         if w._healthy(self.host):
+            self.failures = 0
             if not self.ready:
+                self.answered += 1
+                if self.answered < w.settings.settle_checks:
+                    return
                 log.info("Standby tunnel ready at https://%s", self.host)
             self.ready = True
-            self.failures = self.failed_launches = 0
+            self.failed_launches = 0
             return
+        self.answered = 0
         if not w._origin_up():
             # Nothing can be learned about the tunnel while the app is down.
             self.failures = 0
@@ -191,7 +200,7 @@ class Standby:
         self._reset()
 
     def _reset(self):
-        self.host, self.ready, self.failures, self.retry_at = "", False, 0, 0.0
+        self.host, self.ready, self.failures, self.retry_at, self.answered = "", False, 0, 0.0, 0
 
     def _drop(self, backoff):
         self.stop()
@@ -269,10 +278,16 @@ class Watchdog:
         started = self._clock()
         deadline = started + self.settings.settle_timeout
         slow = False
+        answered = 0  # checks in a row
         while self.running and self.process.poll() is None and self._clock() < deadline:
             if self._healthy(host):
                 self._origin_recovered()
-                return True
+                answered += 1
+                if answered >= self.settings.settle_checks:
+                    return True
+                self._sleep(3)
+                continue
+            answered = 0
             if not self._origin_up():
                 if not self.origin_down:
                     log.warning("%s isn't answering; waiting for it before publishing", self.settings.origin)

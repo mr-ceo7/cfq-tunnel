@@ -52,7 +52,7 @@ MAIN, SPARE = "127.0.0.1:20242", "127.0.0.1:20243"
 class Harness:
     """Drives a Watchdog with fake cloudflared processes, health and time."""
 
-    def __init__(self, hosts, publisher=None, failures=3, more_publishers=(), standby=False):
+    def __init__(self, hosts, publisher=None, failures=3, more_publishers=(), standby=False, checks=1):
         self.hosts = list(hosts)
         self.processes = []
         self.health = {}
@@ -61,7 +61,8 @@ class Harness:
         self.publisher = publisher or Recorder()
         publishers = [self.publisher, *more_publishers]
         settings = Settings(origin="http://127.0.0.1:8000", failures=failures, interval=15,
-                            startup_timeout=10, settle_timeout=10, standby_metrics=SPARE if standby else "")
+                            startup_timeout=10, settle_timeout=10, settle_checks=checks,
+                            standby_metrics=SPARE if standby else "")
         self.watchdog = Watchdog(settings, publishers, start=self.start, hostname=self.hostname,
                                  healthy=lambda host: self.health.get(host, True),
                                  origin_up=lambda: self.origin_up, sleep=self.sleep, clock=lambda: self.now)
@@ -294,3 +295,15 @@ def test_a_hostname_that_takes_many_minutes_is_not_thrown_away(caplog):
     h.watchdog.step()
     assert h.publisher.urls == ["https://slow.trycloudflare.com"] and len(h.processes) == 1
     assert caplog.text.count("can take several minutes") == 1
+
+
+def test_a_new_address_must_answer_three_times_in_a_row():
+    assert Settings(origin="http://x").settle_checks == 3
+    h = Harness(["one.trycloudflare.com"], checks=3)
+    h.watchdog.settings.settle_timeout = 100
+    answers = [True, True, False, True, True, True]
+    asked = []
+    h.watchdog._healthy = lambda host: asked.append(h.now) or (answers.pop(0) if answers else True)
+    h.watchdog.step()
+    assert h.publisher.urls == ["https://one.trycloudflare.com"]
+    assert asked[:6] == [0, 3, 6, 9, 12, 15]  # the miss at 6 s starts the count again

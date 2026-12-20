@@ -223,3 +223,19 @@ def test_standby_needs_its_own_metrics_address():
 def test_systemd_unit_accepts_standby(capsys):
     cli.main(["systemd", "--", "http", "3000", "--standby"])
     assert "http 3000 --standby\n" in capsys.readouterr().out
+
+
+def test_a_standby_is_not_offered_until_it_has_answered_three_passes_in_a_row():
+    h = harness([A, B], checks=3)
+    h.watchdog.settings.settle_timeout = 600  # the harness default of 10 s is shorter than one pass
+    h.health[B] = False
+    h.steps(2)
+    h.health[B] = True
+    h.steps(2)
+    h.health[B] = False
+    h.watchdog.step()   # a miss: the count starts again
+    h.health[B] = True
+    h.steps(2)
+    assert not h.watchdog.standby.ready and set(h.publisher.standbys) == {""}
+    h.watchdog.step()
+    assert h.watchdog.standby.ready and h.publisher.standbys[-1] == url(B)

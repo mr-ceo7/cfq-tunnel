@@ -42,7 +42,7 @@ A named tunnel fixes the address but needs a domain on Cloudflare's DNS. cfq-tun
 
 1. Starts `cloudflared tunnel --url <origin>` with its metrics server on a known port.
 2. Reads the assigned hostname from `cloudflared`'s `/quicktunnel` metrics endpoint.
-3. Waits until the new hostname actually answers (usually seconds, sometimes many minutes). One that stays silent for 30 minutes (`--settle-timeout`) is never published: the previous address stays in place and a fresh tunnel is tried, after 5 seconds at first and up to 5 minutes when launches keep failing. If your service is down, it waits for the service instead.
+3. Waits until the new hostname actually answers, three checks in a row (usually seconds, sometimes many minutes). One that stays silent for 30 minutes (`--settle-timeout`) is never published: the previous address stays in place and a fresh tunnel is tried, after 5 seconds at first and up to 5 minutes when launches keep failing. If your service is down, it waits for the service instead.
 4. Publishes `https://<host>.trycloudflare.com` to every configured target. A target that fails is retried on the next pass; the others aren't run again.
 5. Every 15 seconds, requests your health path through the tunnel. Anything below 500 counts as up; Cloudflare answers 502/530 when the tunnel is gone.
 6. When a check fails, requests the same path from your service directly. If the service itself is down, the tunnel and its address are kept until it is back.
