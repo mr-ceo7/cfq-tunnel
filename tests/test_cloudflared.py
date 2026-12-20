@@ -51,11 +51,11 @@ def test_a_missing_binary_is_explained():
 
 
 def test_cloudflareds_last_words_are_logged(tmp_path, caplog):
-    binary = script(tmp_path, "for i in 1 2 3 4 5 6; do echo line $i >&2; done; echo 429 Too Many Requests >&2; exit 1\n")
+    binary = script(tmp_path, "for i in 1 2 3 4 5 6; do echo line $i >&2; done; echo failed to dial the edge >&2; exit 1\n")
     watchdog = Watchdog(Settings(origin="http://x", metrics="127.0.0.1:9", binary=binary), [],
                         sleep=lambda seconds: time.sleep(0.01))
     watchdog.step()
-    assert "cloudflared: 429 Too Many Requests" in caplog.text
+    assert "cloudflared: failed to dial the edge" in caplog.text
     assert "line 6" in caplog.text and "line 1" not in caplog.text
 
 
@@ -63,3 +63,28 @@ def test_heavy_output_does_not_block_cloudflared(tmp_path):
     process = cloudflared.start(script(tmp_path, "yes 0123456789 | head -n 50000 >&2\n"), "http://x", "127.0.0.1:9")
     assert process.wait(20) == 0
     assert cloudflared.recent_output(process) == ["0123456789"] * 5
+
+
+RATE_LIMIT_OUTPUT = ("echo 'INF Requesting new quick Tunnel on trycloudflare.com...' >&2; "
+                     "echo 'quick tunnel provisioning failed with status 429' >&2; exit 1\n")
+
+
+def test_a_rate_limit_is_named_and_waited_out(tmp_path, caplog):
+    caplog.set_level("INFO")
+    delays = []
+    watchdog = Watchdog(Settings(origin="http://x", metrics="127.0.0.1:9", binary=script(tmp_path, RATE_LIMIT_OUTPUT)),
+                        [], sleep=lambda seconds: delays.append(seconds) or time.sleep(0.01))
+    watchdog.step()
+    assert "refusing new quick tunnels" in caplog.text and "reported no address" not in caplog.text
+    assert delays[-1] == 300  # straight to the longest wait, not 5 s
+    assert "provisioning failed" not in caplog.text  # said once, plainly
+
+
+def test_other_failures_are_not_taken_for_a_rate_limit(tmp_path):
+    process = cloudflared.start(script(tmp_path, "echo 'ERR failed to dial edge: port 4290 timeout 1429ms' >&2; exit 1\n"),
+                                "http://x", "127.0.0.1:9")
+    process.wait(10)
+    assert not cloudflared.rate_limited(process)
+    process = cloudflared.start(script(tmp_path, "echo 'error: 429 Too Many Requests' >&2; exit 1\n"), "http://x", "127.0.0.1:9")
+    process.wait(10)
+    assert cloudflared.rate_limited(process)

@@ -239,3 +239,17 @@ def test_a_standby_is_not_offered_until_it_has_answered_three_passes_in_a_row():
     assert not h.watchdog.standby.ready and set(h.publisher.standbys) == {""}
     h.watchdog.step()
     assert h.watchdog.standby.ready and h.publisher.standbys[-1] == url(B)
+
+
+def test_a_rate_limited_standby_waits_the_longest_delay_and_leaves_the_active_tunnel_alone(monkeypatch, caplog):
+    h = harness([A, B, C])
+    h.watchdog.step()
+    monkeypatch.setattr("cfq_tunnel.cloudflared.rate_limited", lambda process: True)
+    h.processes[1].code = 1
+    h.watchdog.step()
+    assert "Standby tunnel: Cloudflare is refusing new quick tunnels" in caplog.text
+    h.steps(18)   # 270 s: still waiting
+    assert len(h.processes) == 2 and not h.processes[0].terminated
+    monkeypatch.setattr("cfq_tunnel.cloudflared.rate_limited", lambda process: False)
+    h.steps(3)
+    assert len(h.processes) == 3 and h.publisher.urls == [url(A)] * len(h.publisher.urls)

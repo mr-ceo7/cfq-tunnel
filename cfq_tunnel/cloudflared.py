@@ -1,6 +1,7 @@
 """Starting cloudflared and asking it for the quick tunnel's address."""
 
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -67,6 +68,14 @@ def recent_output(process):
     if process.poll() is not None:
         reader.join(1)  # let it read what was written just before the exit
     return list(process.recent)
+
+
+_RATE_LIMITED = re.compile(r"\b429\b|too many requests", re.IGNORECASE)
+
+
+def rate_limited(process):
+    """True when cloudflared's last words say Cloudflare refused to create a quick tunnel (HTTP 429)."""
+    return any(_RATE_LIMITED.search(line) for line in recent_output(process))
 
 
 def hostname(metrics, timeout=3):

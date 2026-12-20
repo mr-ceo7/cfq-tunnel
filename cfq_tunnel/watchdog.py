@@ -94,6 +94,10 @@ def check_origin(origin, health_path, timeout=10):
         return False
 
 
+RATE_LIMITED = ("Cloudflare is refusing new quick tunnels from this address for now (HTTP 429: too many were "
+                "created recently). Tunnels that are already running are not affected")
+
+
 def terminate(process):
     """Stop a cloudflared, if it is still running."""
     if process and process.poll() is None:
@@ -145,6 +149,10 @@ class Standby:
             self.deadline = now + w.settings.startup_timeout
             return
         if self.process.poll() is not None:
+            if cloudflared.rate_limited(self.process):
+                log.error("Standby tunnel: %s", RATE_LIMITED)
+                self._drop(backoff=True, limited=True)
+                return
             log.warning("The standby cloudflared exited with %s", self.process.poll())
             for line in cloudflared.recent_output(self.process):
                 log.warning("cloudflared: %s", line)
@@ -202,14 +210,16 @@ class Standby:
     def _reset(self):
         self.host, self.ready, self.failures, self.retry_at, self.answered = "", False, 0, 0.0, 0
 
-    def _drop(self, backoff):
+    def _drop(self, backoff, limited=False):
         self.stop()
         if backoff:
-            self._retry_later()
+            self._retry_later(limited)
 
-    def _retry_later(self):
+    def _retry_later(self, limited=False):
         settings = self.watchdog.settings
         delay = min(settings.retry_delay * 2 ** min(self.failed_launches, 30), settings.max_retry_delay)
+        if limited:
+            delay = settings.max_retry_delay
         self.failed_launches += 1
         self.retry_at = self.watchdog._clock() + delay
 
@@ -305,9 +315,11 @@ class Watchdog:
             log.info("%s is answering again", self.settings.origin)
             self.origin_down = False
 
-    def _retry_later(self):
+    def _retry_later(self, limited=False):
         """Wait longer after each launch in a row that failed, to go easy on Cloudflare."""
         delay = min(self.settings.retry_delay * 2 ** min(self.failed_launches, 30), self.settings.max_retry_delay)
+        if limited:  # every further request may keep the limit in place
+            delay = self.settings.max_retry_delay
         self.failed_launches += 1
         log.info("Next attempt in %.0f s", delay)
         self._sleep(delay)
@@ -378,13 +390,21 @@ class Watchdog:
                 self.host = self._launch()
             elif not self.host:
                 self.host = self._await_host()
+            process = self.process
             if not self.running:
                 return
             if not self.host:
+                limited = False
                 if self.process is not None:
-                    log.error("cloudflared reported no address; trying again")
-                    self._stop_process(log_output=True)
-                self._retry_later()
+                    self._stop_process()  # before reading its output: all of it is in by then
+                    limited = cloudflared.rate_limited(process)
+                    if limited:
+                        log.error(RATE_LIMITED)
+                    else:
+                        log.error("cloudflared reported no address; trying again")
+                        for line in cloudflared.recent_output(process):
+                            log.warning("cloudflared: %s", line)
+                self._retry_later(limited)
                 return
             if not ready and not self._settle(self.host):
                 if not self.running:
