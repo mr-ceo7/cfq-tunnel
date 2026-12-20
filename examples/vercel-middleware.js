@@ -17,6 +17,7 @@ const STANDBY_KEY = 'api_origin_standby'
 const DROP = ['host', 'connection', 'content-length']
 const REPEATABLE = ['GET', 'HEAD', 'OPTIONS']
 const CACHE_MS = 30_000
+const RECHECK_MS = 5_000 // at most one forced re-read per this long, however many requests fail
 let cached = { origin: '', standby: '', at: 0 }
 
 async function readItem(store, key) {
@@ -30,7 +31,8 @@ async function readItem(store, key) {
 }
 
 async function origins(fresh) {
-  if (!fresh && cached.origin && Date.now() - cached.at < CACHE_MS) return cached
+  const age = Date.now() - cached.at
+  if (cached.origin && age < (fresh ? RECHECK_MS : CACHE_MS)) return cached
   const store = process.env.EDGE_CONFIG
   if (store) {
     try {
@@ -90,13 +92,18 @@ export default async function middleware(request) {
     if (doubtful) doubtful.body?.cancel()
     return response
   }
-  if (doubtful) {
-    // Both tunnels say 502, or there is no standby: it is the app that is down.
-    response?.body?.cancel()
-    return doubtful
-  }
+  if (response) response.body?.cancel() // a second 502
 
+  // The cached addresses may be up to 30 s old: a standby that has come up since isn't among them.
   const fresh = await origins(true)
-  response = (await attempt(fresh.origin)) || (await attempt(fresh.standby))
-  return response || new Response('The backend is restarting. Try again in a moment.', { status: 503 })
+  for (const origin of [fresh.origin, fresh.standby]) {
+    response = await attempt(origin)
+    if (response && !(doubtful && response.status === 502)) {
+      if (doubtful) doubtful.body?.cancel()
+      return response
+    }
+    if (response) response.body?.cancel()
+  }
+  // Every tunnel says 502, so it is the app that is down: pass its answer on.
+  return doubtful || new Response('The backend is restarting. Try again in a moment.', { status: 503 })
 }
