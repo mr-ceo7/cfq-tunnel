@@ -8,8 +8,9 @@ from cfq_tunnel.watchdog import Settings, Watchdog, check_origin
 
 
 class FakeProcess:
-    def __init__(self, host):
+    def __init__(self, host, metrics=""):
         self.host = host
+        self.metrics = metrics
         self.code = None
         self.terminated = False
 
@@ -32,17 +33,26 @@ class Recorder:
 
     def __init__(self, ok=True):
         self.urls = []
+        self.standbys = []
         self.ok = ok
 
-    def publish(self, url):
+    def publish(self, url, standby_url=None):
         self.urls.append(url)
+        self.standbys.append(standby_url)
         return self.ok
+
+
+class StandbyRecorder(Recorder):
+    uses_standby = True
+
+
+MAIN, SPARE = "127.0.0.1:20242", "127.0.0.1:20243"
 
 
 class Harness:
     """Drives a Watchdog with fake cloudflared processes, health and time."""
 
-    def __init__(self, hosts, publisher=None, failures=3, more_publishers=()):
+    def __init__(self, hosts, publisher=None, failures=3, more_publishers=(), standby=False):
         self.hosts = list(hosts)
         self.processes = []
         self.health = {}
@@ -51,18 +61,25 @@ class Harness:
         self.publisher = publisher or Recorder()
         publishers = [self.publisher, *more_publishers]
         settings = Settings(origin="http://127.0.0.1:8000", failures=failures, interval=15,
-                            startup_timeout=10, settle_timeout=10)
+                            startup_timeout=10, settle_timeout=10, standby_metrics=SPARE if standby else "")
         self.watchdog = Watchdog(settings, publishers, start=self.start, hostname=self.hostname,
                                  healthy=lambda host: self.health.get(host, True),
                                  origin_up=lambda: self.origin_up, sleep=self.sleep, clock=lambda: self.now)
 
-    def start(self):
-        process = FakeProcess(self.hosts.pop(0) if self.hosts else "")
+    def start(self, metrics):
+        process = FakeProcess(self.hosts.pop(0) if self.hosts else "", metrics)
         self.processes.append(process)
         return process
 
-    def hostname(self):
-        return self.processes[-1].host
+    def hostname(self, metrics):
+        for process in reversed(self.processes):
+            if process.metrics == metrics and process.code is None:
+                return process.host
+        return ""
+
+    def steps(self, count):
+        for _ in range(count):
+            self.watchdog.step()
 
     def sleep(self, seconds):
         self.now += seconds
@@ -248,8 +265,8 @@ def test_only_the_failed_publisher_is_retried_even_when_names_match():
 
 def test_stop_interrupts_the_wait_between_checks():
     process = FakeProcess("one.trycloudflare.com")
-    watchdog = Watchdog(Settings(origin="http://x", interval=30), [], start=lambda: process,
-                        hostname=lambda: process.host, healthy=lambda host: True)
+    watchdog = Watchdog(Settings(origin="http://x", interval=30), [], start=lambda metrics: process,
+                        hostname=lambda metrics: process.host, healthy=lambda host: True)
     threading.Timer(0.3, watchdog.stop).start()
     started = time.monotonic()
     watchdog.run()

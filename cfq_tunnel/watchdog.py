@@ -33,6 +33,7 @@ class Settings:
     settle_timeout: float = 1800.0
     retry_delay: float = 5.0          # wait after a failed launch; doubles each time in a row...
     max_retry_delay: float = 300.0    # ...up to this
+    standby_metrics: str = ""         # metrics address of a second, standby tunnel; "" for none
     extra_args: list = field(default_factory=list)
 
 
@@ -88,14 +89,129 @@ def check_origin(origin, health_path, timeout=10):
         return False
 
 
+def terminate(process):
+    """Stop a cloudflared, if it is still running."""
+    if process and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(10)
+        except Exception:  # noqa: BLE001 - a stuck cloudflared just gets killed
+            process.kill()
+            process.wait()
+
+
+class Standby:
+    """
+    A second quick tunnel to the same origin, kept running so that the watchdog can switch to an address that
+    already answers when the active tunnel dies. tick() does one small piece of work and never waits: the
+    watchdog calls it once per pass, between the active tunnel's health checks.
+    """
+
+    def __init__(self, watchdog, metrics):
+        self.watchdog = watchdog
+        self.metrics = metrics
+        self.process = None
+        self.host = ""
+        self.ready = False        # the address has answered
+        self.failures = 0
+        self.deadline = 0.0       # for the current stage: reporting an address, then answering
+        self.retry_at = 0.0
+        self.failed_launches = 0  # in a row
+
+    @property
+    def url(self):
+        """The standby address clients may fall back to; "" until it has answered."""
+        return f"https://{self.host}" if self.ready else ""
+
+    def tick(self):
+        w = self.watchdog
+        now = w._clock()
+        if self.process is None:
+            if now < self.retry_at:
+                return
+            try:
+                self.process = w._start(self.metrics)
+            except cloudflared.PortInUse as exc:
+                log.error("Standby tunnel: %s", str(exc).replace("--metrics", "--standby-metrics"))
+                self._retry_later()
+                return
+            log.info("Starting a standby tunnel")
+            self.deadline = now + w.settings.startup_timeout
+            return
+        if self.process.poll() is not None:
+            log.warning("The standby cloudflared exited with %s", self.process.poll())
+            for line in cloudflared.recent_output(self.process):
+                log.warning("cloudflared: %s", line)
+            self._drop(backoff=not self.ready)
+            return
+        if not self.host:
+            self.host = w._hostname(self.metrics)
+            if not self.host:
+                if now >= self.deadline:
+                    log.error("The standby cloudflared reported no address")
+                    self._drop(backoff=True)
+                return
+            self.deadline = now + w.settings.settle_timeout
+        if w._healthy(self.host):
+            if not self.ready:
+                log.info("Standby tunnel ready at https://%s", self.host)
+            self.ready = True
+            self.failures = self.failed_launches = 0
+            return
+        if not w._origin_up():
+            # Nothing can be learned about the tunnel while the app is down.
+            self.failures = 0
+            if not self.ready:
+                self.deadline = now + w.settings.settle_timeout
+            return
+        if not self.ready:
+            if now >= self.deadline:
+                log.warning("The standby tunnel %s never answered; replacing it", self.host)
+                self._drop(backoff=True)
+            return
+        self.failures += 1
+        if self.failures >= w.settings.failures:
+            log.warning("The standby tunnel %s stopped answering; replacing it", self.host)
+            self._drop(backoff=False)
+
+    def take(self):
+        """Hand the running tunnel over as (process, host, ready) and forget it; None if nothing is running."""
+        if self.process is None or self.process.poll() is not None:
+            return None
+        taken = (self.process, self.host, self.ready)
+        self.process = None
+        self._reset()
+        return taken
+
+    def stop(self):
+        terminate(self.process)
+        self.process = None
+        self._reset()
+
+    def _reset(self):
+        self.host, self.ready, self.failures, self.retry_at = "", False, 0, 0.0
+
+    def _drop(self, backoff):
+        self.stop()
+        if backoff:
+            self._retry_later()
+
+    def _retry_later(self):
+        settings = self.watchdog.settings
+        delay = min(settings.retry_delay * 2 ** min(self.failed_launches, 30), settings.max_retry_delay)
+        self.failed_launches += 1
+        self.retry_at = self.watchdog._clock() + delay
+
+
 class Watchdog:
     def __init__(self, settings, publishers, *, start=None, hostname=None, healthy=None, origin_up=None, sleep=None,
                  clock=None):
         self.settings = settings
         self.publishers = list(publishers)
         binary = cloudflared.find_binary(settings.binary)
-        self._start = start or (lambda: cloudflared.start(binary, settings.origin, settings.metrics, settings.extra_args))
-        self._hostname = hostname or (lambda: cloudflared.hostname(settings.metrics))
+        self._start = start or (lambda metrics: cloudflared.start(binary, settings.origin, metrics,
+                                                                  settings.extra_args))
+        self._hostname = hostname or cloudflared.hostname
         self._healthy = healthy or (lambda host: check(f"https://{host}{settings.health_path}"))
         self._origin_up = origin_up or (lambda: check_origin(settings.origin, settings.health_path))
         self._sleep = sleep or self._pause
@@ -109,6 +225,10 @@ class Watchdog:
         self.failures = 0
         self.origin_down = False
         self.failed_launches = 0  # in a row
+        # The two tunnels swap metrics addresses at each switch: a promoted standby keeps the one it started with.
+        self.metrics = settings.metrics
+        self.standby = Standby(self, settings.standby_metrics) if settings.standby_metrics else None
+        self.published_standby = None  # standby address the publishers were last given; None without a standby
 
     def _pause(self, seconds):
         """Sleep in short slices: time.sleep() resumes after a signal, which would delay stop()."""
@@ -123,13 +243,16 @@ class Watchdog:
     def _launch(self):
         log.info("Starting a quick tunnel to %s", self.settings.origin)
         try:
-            self.process = self._start()
+            self.process = self._start(self.metrics)
         except cloudflared.PortInUse as exc:
             log.error("%s", exc)
             return ""
+        return self._await_host()
+
+    def _await_host(self):
         deadline = self._clock() + self.settings.startup_timeout
         while self.running and self._clock() < deadline and self.process.poll() is None:
-            host = self._hostname()
+            host = self._hostname(self.metrics)
             if host:
                 return host
             self._sleep(1)
@@ -176,24 +299,31 @@ class Watchdog:
             log.warning("cloudflared: %s", line)
 
     def _stop_process(self, log_output=False):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(10)
-            except Exception:  # noqa: BLE001 - a stuck cloudflared just gets killed
-                self.process.kill()
-                self.process.wait()
+        terminate(self.process)
         if log_output and self.process:
             self._log_output()
         self.process = None
 
-    def _publish(self, host, publishers):
+    def _adopt_standby(self):
+        """Make the standby the active tunnel. True if it was already answering, None if there is none to take."""
+        taken = self.standby.take() if self.standby else None
+        if taken is None:
+            return None
+        self.process, self.host, ready = taken
+        self.metrics, self.standby.metrics = self.standby.metrics, self.metrics
+        if ready:
+            log.info("Switching to the standby tunnel at https://%s", self.host)
+        else:
+            log.info("Switching to the standby tunnel, which isn't answering yet")
+        return ready
+
+    def _publish(self, host, standby_url, publishers):
         """Publish to each of `publishers`; returns the ones that failed."""
         url = f"https://{host}"
-        failed = [p for p in publishers if not p.publish(url)]
+        failed = [p for p in publishers if not p.publish(url, standby_url)]
         done = [p.name for p in publishers if p not in failed]
         if done:
-            log.info("Published %s to %s", url, ", ".join(done))
+            log.info("Published %s%s to %s", url, f" (standby {standby_url})" if standby_url else "", ", ".join(done))
         if failed:
             log.warning("Couldn't publish %s to %s (will retry)", url, ", ".join(p.name for p in failed))
         return failed
@@ -207,7 +337,11 @@ class Watchdog:
                 self._log_output()
                 self.process = None
                 self.restarts += 1
-            self.host = self._launch()
+            ready = self._adopt_standby()
+            if ready is None:
+                self.host = self._launch()
+            elif not self.host:
+                self.host = self._await_host()
             if not self.running:
                 return
             if not self.host:
@@ -216,7 +350,7 @@ class Watchdog:
                     self._stop_process(log_output=True)
                 self._retry_later()
                 return
-            if not self._settle(self.host):
+            if not ready and not self._settle(self.host):
                 if not self.running:
                     return
                 exited = self.process.poll() is not None
@@ -226,13 +360,20 @@ class Watchdog:
                 self._retry_later()
                 return
             self.failures = self.failed_launches = 0
+        standby_url = None
+        if self.standby:
+            self.standby.tick()
+            standby_url = self.standby.url
         if self.host != self.published:
             self.published = self.host
-            self.pending = self.publishers
+            self.pending = list(self.publishers)
             if not self.publishers:
                 log.info("Tunnel address: https://%s (no publishers configured)", self.host)
+        elif standby_url != self.published_standby:
+            self.pending += [p for p in self.publishers if getattr(p, "uses_standby", False) and p not in self.pending]
+        self.published_standby = standby_url
         if self.pending:
-            self.pending = self._publish(self.host, self.pending)
+            self.pending = self._publish(self.host, standby_url, self.pending)
         self._sleep(self.settings.interval)
         if not self.running:
             return
@@ -260,6 +401,8 @@ class Watchdog:
                 self.step()
         finally:
             self._stop_process()
+            if self.standby:
+                self.standby.stop()
 
     def stop(self, *_):
         self.running = False

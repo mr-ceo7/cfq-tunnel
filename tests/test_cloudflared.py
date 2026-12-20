@@ -26,12 +26,12 @@ def test_another_tunnels_hostname_is_never_published(busy_port):
     class Publisher:
         name = "recorder"
 
-        def publish(self, url):
+        def publish(self, url, standby_url=None):
             urls.append(url)
             return True
 
     watchdog = Watchdog(Settings(origin="http://x", metrics=busy_port, binary="/nonexistent"), [Publisher()],
-                        hostname=lambda: "other.trycloudflare.com", healthy=lambda host: True,
+                        hostname=lambda metrics: "other.trycloudflare.com", healthy=lambda host: True,
                         sleep=lambda seconds: None)
     watchdog.step()
     assert urls == [] and watchdog.process is None
