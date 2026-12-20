@@ -3,6 +3,10 @@
 // --standby, a second tunnel's address in `api_origin_standby`. This reads both, caches them for 30 s, and
 // when the tunnel has gone: tries the standby at once, then looks the addresses up again.
 //
+// "Gone" is a 530 from Cloudflare or no answer at all. A tunnel that died seconds ago answers 502 instead,
+// which is also what an app that is down looks like. So a 502 is retried on the standby too, but only for
+// requests that are safe to send twice (GET, HEAD, OPTIONS): the first attempt may have reached the app.
+//
 // Project settings: EDGE_CONFIG (the Edge Config connection string) and, optionally, API_ORIGIN as a fallback.
 // Works with any framework Vercel hosts: save as middleware.js in the project root.
 
@@ -11,6 +15,7 @@ export const config = { matcher: ['/api/:path*', '/auth/:path*'] }
 const KEY = 'api_origin'
 const STANDBY_KEY = 'api_origin_standby'
 const DROP = ['host', 'connection', 'content-length']
+const REPEATABLE = ['GET', 'HEAD', 'OPTIONS']
 const CACHE_MS = 30_000
 let cached = { origin: '', standby: '', at: 0 }
 
@@ -74,14 +79,21 @@ export default async function middleware(request) {
   }
 
   let response = await attempt(known.origin)
-  if (response) return response
+  const doubtful = response && response.status === 502 && REPEATABLE.includes(request.method) ? response : null
+  if (response && !doubtful) return response
 
   // The standby is a second tunnel to the same backend that is already up.
   response = await attempt(known.standby)
-  if (response) {
+  if (response && !(doubtful && response.status === 502)) {
     // Send later requests straight to it, until cfq-tunnel's own switch shows up in Edge Config.
     if (cached.origin === known.origin) cached = { origin: known.standby, standby: '', at: Date.now() }
+    if (doubtful) doubtful.body?.cancel()
     return response
+  }
+  if (doubtful) {
+    // Both tunnels say 502, or there is no standby: it is the app that is down.
+    response?.body?.cancel()
+    return doubtful
   }
 
   const fresh = await origins(true)
