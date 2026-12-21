@@ -307,3 +307,20 @@ def test_a_new_address_must_answer_three_times_in_a_row():
     h.watchdog.step()
     assert h.publisher.urls == ["https://one.trycloudflare.com"]
     assert asked[:6] == [0, 3, 6, 9, 12, 15]  # the miss at 6 s starts the count again
+
+
+def test_a_publisher_that_raises_is_a_failed_publish_not_a_crash(caplog):
+    class Broken(Recorder):
+        name = "broken"
+
+        def publish(self, url, *more):
+            super().publish(url)
+            raise ValueError("unknown url type")
+
+    broken, working = Broken(), Recorder()
+    h = Harness(["one.trycloudflare.com"], publisher=broken, more_publishers=[working])
+    for _ in range(3):
+        h.watchdog.step()
+    assert len(h.processes) == 1 and not h.processes[0].terminated  # the tunnel was not thrown away
+    assert len(broken.urls) == 3 and len(working.urls) == 1          # retried, like any failed publish
+    assert "Publishing to broken failed" in caplog.text and "unknown url type" in caplog.text
