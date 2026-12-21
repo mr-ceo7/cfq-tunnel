@@ -8,6 +8,8 @@
 // requests that are safe to send twice (GET, HEAD, OPTIONS): the first attempt may have reached the app.
 //
 // Project settings: EDGE_CONFIG (the Edge Config connection string) and, optionally, API_ORIGIN as a fallback.
+// When cfq-tunnel runs with --protect, also TUNNEL_SECRET: the same value as its CFQ_ORIGIN_SECRET. It is sent
+// to the backend in a header and never to the browser.
 // Works with any framework Vercel hosts: save as middleware.js in the project root.
 
 export const config = { matcher: ['/api/:path*', '/auth/:path*'] }
@@ -16,6 +18,7 @@ const KEY = 'api_origin'
 const STANDBY_KEY = 'api_origin_standby'
 const DROP = ['host', 'connection', 'content-length']
 const REPEATABLE = ['GET', 'HEAD', 'OPTIONS']
+const SECRET_HEADER = 'x-tunnel-secret'
 const CACHE_MS = 30_000
 const RECHECK_MS = 5_000 // at most one forced re-read per this long, however many requests fail
 let cached = { origin: '', standby: '', at: 0 }
@@ -52,6 +55,8 @@ export default async function middleware(request) {
   const url = new URL(request.url)
   const headers = new Headers(request.headers)
   for (const name of DROP) headers.delete(name)
+  headers.delete(SECRET_HEADER) // never a visitor's own
+  if (process.env.TUNNEL_SECRET) headers.set(SECRET_HEADER, process.env.TUNNEL_SECRET)
   const body = ['GET', 'HEAD'].includes(request.method) ? undefined : await request.arrayBuffer()
 
   // The response, or null when there is no tunnel at that address any more (Cloudflare answers 530).

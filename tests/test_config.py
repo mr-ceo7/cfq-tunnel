@@ -148,6 +148,7 @@ def test_a_missing_file_is_explained(tmp_path):
 def test_the_example_config_is_valid(monkeypatch):
     import os
     monkeypatch.setenv("VERCEL_TOKEN", "tok")
+    monkeypatch.setenv("CFQ_ORIGIN_SECRET", "0123456789abcdef0123")
     example = os.path.join(os.path.dirname(__file__), "..", "examples", "cfq-tunnel.toml")
     loaded = config.load(example, cli.config_check)
     assert list(loaded.tunnels) == ["api", "admin"]
