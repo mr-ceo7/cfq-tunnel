@@ -164,12 +164,11 @@ def test_stopping_stops_every_tunnel_and_removes_the_pid_file(up):
 
 def test_a_second_up_for_the_same_file_is_refused(up, tmp_path):
     manager = up(TWO)
-    open(manager.config.pid_file, "w").write(f"{os.getppid()}\n")  # some other live process
     second = Manager(manager.path, cli.config_check, cli.config_setup, watchdog=FakeWatchdog,
                      port_in_use=lambda address: False)
-    with pytest.raises(AlreadyRunning, match="already running"):
+    with pytest.raises(AlreadyRunning, match=f"already running .* \\(pid {os.getpid()}\\)"):
         second.run()
-    assert os.path.exists(manager.config.pid_file)  # and it left the first one's file alone
+    assert open(manager.config.pid_file).read().strip() == str(os.getpid())  # the first one's file is untouched
 
 
 def test_a_stale_pid_file_does_not_block_a_start(up, tmp_path, monkeypatch):
@@ -178,9 +177,22 @@ def test_a_stale_pid_file_does_not_block_a_start(up, tmp_path, monkeypatch):
     from cfq_tunnel import config
     pid_file = config.load(str(up.path)).pid_file
     os.makedirs(os.path.dirname(pid_file))
-    open(pid_file, "w").write("999999999\n")
+    open(pid_file, "w").write(f"{os.getppid()}\n")  # left by a crash; the number now belongs to a live program
     manager = up(TWO)
     assert open(manager.config.pid_file).read().strip() == str(os.getpid())
+
+
+def test_reload_never_signals_the_number_in_a_pid_file_nobody_holds(up, monkeypatch):
+    from cfq_tunnel import config
+    up.path.write_text(TWO)
+    loaded = config.load(str(up.path))
+    os.makedirs(os.path.dirname(loaded.pid_file), exist_ok=True)
+    open(loaded.pid_file, "w").write(f"{os.getppid()}\n")  # a live program that is not cfq-tunnel
+    sent = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    with pytest.raises(LookupError, match="isn't running"):
+        signal_reload(loaded)
+    assert sent == []
 
 
 def test_each_tunnel_logs_to_its_own_file_and_is_named_on_the_console(up):

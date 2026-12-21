@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import threading
@@ -134,10 +135,15 @@ def test_reload_command_checks_the_file_first(project, monkeypatch):
     assert "isn't running" in str(run("reload")[0])
     sent = []
     os.makedirs(loaded.state_dir)
-    open(loaded.pid_file, "w").write("4242\n")
     monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
-    code, out, _ = run("reload")
-    assert code == 0 and "pid 4242" in out and sent == [(4242, 1)]
+    with open(loaded.pid_file, "w") as held:
+        held.write("4242\n")
+        held.flush()
+        fcntl.flock(held, fcntl.LOCK_EX)  # as a running `up` holds it
+        code, out, _ = run("reload")
+        assert code == 0 and "pid 4242" in out and sent == [(4242, 1)]
+    # Once nobody holds the file, its number is not to be trusted.
+    assert "isn't running" in str(run("reload")[0]) and sent == [(4242, 1)]
 
 
 def test_up_refuses_a_bad_file_and_a_second_copy(project, monkeypatch):
@@ -146,8 +152,11 @@ def test_up_refuses_a_bad_file_and_a_second_copy(project, monkeypatch):
     assert "[tunnels.api] Edge Config publishing needs" in str(run("up")[0])
     monkeypatch.setenv("VERCEL_TOKEN", "tok")
     os.makedirs(loaded.state_dir)
-    open(loaded.pid_file, "w").write(f"{os.getppid()}\n")
-    assert "already running" in str(run("up")[0])
+    with open(loaded.pid_file, "w") as held:
+        held.write("4242\n")
+        held.flush()
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert "already running for" in str(run("up")[0])
 
 
 def test_systemd_unit_for_a_config_file(project, monkeypatch):

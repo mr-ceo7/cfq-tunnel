@@ -128,10 +128,15 @@ def load(path, check=None):
         if key in data and (not isinstance(data[key], kind) or isinstance(data[key], bool) != (kind is bool)):
             raise ConfigError(f"{key} must be {'true or false' if kind is bool else 'a number' if kind is int else 'a path'}")
     path = os.path.realpath(path)
+    # A relative directory is relative to the config file: `up`, `list`, `logs` and `reload` have to agree on
+    # it wherever each of them is run from.
+    here = os.path.dirname(path)
     home = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     # Per config file, so two configs with a tunnel of the same name don't share files.
     state_dir = os.path.expanduser(data.get("state_dir") or os.path.join(
         home, "cfq-tunnel", hashlib.sha1(path.encode()).hexdigest()[:12]))
+    state_dir = os.path.normpath(os.path.join(here, state_dir))
     log_dir = os.path.expanduser(data.get("log_dir") or os.path.join(state_dir, "logs"))
-    return Config(path, merged, os.path.abspath(state_dir), os.path.abspath(log_dir),
+    log_dir = os.path.normpath(os.path.join(here, log_dir))
+    return Config(path, merged, state_dir, log_dir,
                   data.get("metrics_base", 20242), data.get("ipv4", False))

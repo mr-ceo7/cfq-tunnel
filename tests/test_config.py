@@ -64,6 +64,18 @@ def test_files_live_in_a_directory_per_config_file(tmp_path, monkeypatch):
     assert one.state_dir != two.state_dir and one.state_dir.startswith(str(tmp_path / "state" / "cfq-tunnel"))
     assert one.state_file("a") == one.state_dir + "/a.json" and one.log_file("a") == one.state_dir + "/logs/a.log"
     assert one.pid_file == one.state_dir + "/up.pid"
+
+
+def test_relative_directories_are_relative_to_the_config_file(tmp_path, monkeypatch):
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    project.mkdir(), elsewhere.mkdir()
+    (project / "c.toml").write_text('state_dir = "state"\nlog_dir = "../logs"\n[tunnels.a]\nport = 1\n')
+    seen = set()
+    for cwd, path in ((project, "c.toml"), (elsewhere, "../project/c.toml"), (tmp_path, str(project / "c.toml"))):
+        monkeypatch.chdir(cwd)
+        loaded = config.load(path)
+        seen.add((loaded.state_dir, loaded.log_dir))
+    assert seen == {(str(project / "state"), str(tmp_path / "logs"))}
     three = load(tmp_path, 'state_dir = "/var/lib/cfq"\nlog_dir = "/var/log/cfq"\nmetrics_base = 9000\nipv4 = true\n'
                            "[tunnels.a]\nport = 1\n")
     assert three.process_wide() == ("/var/lib/cfq", "/var/log/cfq", 9000, True)

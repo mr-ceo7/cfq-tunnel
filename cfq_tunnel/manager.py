@@ -7,6 +7,11 @@ restart costs that tunnel its address.
 
 import logging
 import os
+
+try:
+    import fcntl
+except ImportError:  # not on Windows
+    fcntl = None
 import signal
 import threading
 import time
@@ -142,20 +147,39 @@ class Manager:
             log.info("%d other tunnel%s kept running with the same address", kept, "" if kept == 1 else "s")
 
     def _claim_pid_file(self):
+        """
+        Write our pid and keep the file locked for as long as we run. The lock is what says "running": a pid
+        alone can't, because after a crash the number left in the file goes to some other program.
+        """
         path = self.config.pid_file
-        try:
-            with open(path) as handle:
-                pid = int(handle.read().strip())
-            os.kill(pid, 0)
-        except (OSError, ValueError):
-            pid = 0
-        if pid and pid != os.getpid():
-            raise AlreadyRunning(f"cfq-tunnel up is already running for {self.path} (pid {pid}); "
-                                 "use cfq-tunnel reload to apply changes")
         os.makedirs(self.config.state_dir, exist_ok=True)
-        with open(path, "w") as handle:
-            handle.write(f"{os.getpid()}\n")
+        if fcntl is None:
+            pid = running_pid(path)
+            if pid and pid != os.getpid():
+                raise AlreadyRunning(self._already(pid))
+            handle = open(path, "w")
+        else:
+            handle = open(path, "a+")
+            for attempt in range(5):  # a `reload` or `list` looking at the file holds it for a moment
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                handle.seek(0)
+                pid = handle.read().strip()
+                handle.close()
+                raise AlreadyRunning(self._already(pid or "unknown"))
+            handle.seek(0)
+            handle.truncate()
+        handle.write(f"{os.getpid()}\n")
+        handle.flush()
+        self._pid_handle = handle
         self._claimed_pid_file = True
+
+    def _already(self, pid):
+        return f"cfq-tunnel up is already running for {self.path} (pid {pid}); use cfq-tunnel reload to apply changes"
 
     def stop(self, *_):
         self.running = False
@@ -182,14 +206,36 @@ class Manager:
                     os.remove(self.config.pid_file)
                 except OSError:
                     pass
+                self._pid_handle.close()  # which lets go of the lock
+
+
+def running_pid(pid_file):
+    """
+    The pid of the `up` that owns this pid file, or 0 when none is running. A running `up` keeps the file
+    locked; a file nobody holds was left by one that crashed, and its number may by now belong to any program.
+    """
+    try:
+        with open(pid_file) as handle:
+            if fcntl is None:
+                pid = int(handle.read().strip())
+                os.kill(pid, 0)
+                return pid
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return int(handle.read().strip())
+            return 0
+    except (OSError, ValueError):
+        return 0
 
 
 def signal_reload(config):
     """Ask the `up` running this config to reload. Returns its pid; raises LookupError when none runs."""
+    pid = running_pid(config.pid_file)
     try:
-        with open(config.pid_file) as handle:
-            pid = int(handle.read().strip())
+        if not pid:
+            raise ProcessLookupError
         os.kill(pid, signal.SIGHUP)
-    except (OSError, ValueError):
+    except OSError:
         raise LookupError(f"cfq-tunnel up isn't running for {config.path}") from None
     return pid
