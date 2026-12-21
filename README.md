@@ -20,6 +20,7 @@ It came out of running a FastAPI backend on a home server behind a Vercel fronte
 - [Commands](#commands)
 - [Publishing the Address](#publishing-the-address)
 - [Hot Standby](#hot-standby)
+- [Several Tunnels](#several-tunnels)
 - [Running as a Service](#running-as-a-service)
 - [Frontend on Vercel](#frontend-on-vercel)
 - [Things That Bite](#things-that-bite)
@@ -79,7 +80,7 @@ On SIGTERM or Ctrl-C it stops its `cloudflared` before exiting.
 
 ## Install
 
-Needs Python 3.8+ and [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/). No Python dependencies.
+Needs Python 3.8+ (3.11+ for [config files](#several-tunnels)) and [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/). No Python dependencies.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mr-ceo7/cfq-tunnel/main/install.sh | bash
@@ -145,9 +146,13 @@ Prints the current tunnel URL, or exits 1 when there is none. `--standby` prints
 
 `status` reads the state file that `run` keeps (and removes on exit), so pass the same `--metrics` or `--state-file` as the run, as the same user. Run as another user, it falls back to asking `cloudflared` on the metrics port, which is right without a standby and can name the wrong tunnel with one; give `--state-file` a shared path in that case.
 
+### `cfq-tunnel up`, `reload`, `list`, `logs`
+
+Run and look after several tunnels from one config file. See [Several Tunnels](#several-tunnels).
+
 ### `cfq-tunnel systemd [--name N] [--user U] [--env-file F] -- <run options>`
 
-Prints a systemd unit for the given run options. See [Running as a Service](#running-as-a-service).
+Prints a systemd unit for the given run options, or with `--config FILE` for `cfq-tunnel up` on that file. See [Running as a Service](#running-as-a-service).
 
 ## Publishing the Address
 
@@ -222,6 +227,49 @@ cfq-tunnel http 8000 --standby --edge-config ecfg_xxxxxxxx --vercel-team team_xx
 - Both tunnels run on one machine over one connection. A power cut or a network drop takes both; the standby covers a tunnel dying, not the host.
 - If the active tunnel dies before the standby has ever answered, the standby is promoted anyway and cfq-tunnel waits for it as it would for any new tunnel.
 
+## Several Tunnels
+
+One config file, one process, any number of services. [`examples/cfq-tunnel.toml`](examples/cfq-tunnel.toml) is a commented starting point.
+
+```toml
+[defaults]                 # for every tunnel, unless the tunnel sets its own
+standby = true
+
+[tunnels.api]
+port = 8000
+health_path = "/health"
+edge_config = "ecfg_xxxxxxxx"
+write_file = "/run/my-app/api-url"
+
+[tunnels.admin]
+url = "http://127.0.0.1:9000"
+standby = false
+```
+
+Each tunnel takes the options of [`cfq-tunnel run`](#cfq-tunnel-run), written with underscores, plus `port` or `url`. Repeatable options (`webhook`, `write_file`, `on_change`) take one value or a list. Tokens stay in the environment, as with `run`. Metrics ports are picked for you, two in a row per tunnel, starting at `metrics_base` (20242) and skipping any in use.
+
+```bash
+cfq-tunnel up                 # runs ./cfq-tunnel.toml, or ~/.config/cfq-tunnel/config.toml, or -c FILE
+cfq-tunnel list               # every tunnel, its address, its standby and its service
+cfq-tunnel list api           # just that tunnel's URL, for scripts
+cfq-tunnel logs api -f        # that tunnel's own log; -n 200 for more history
+cfq-tunnel reload             # after editing the file
+```
+
+```text
+NAME   ADDRESS                               STANDBY                               SERVICE
+api    https://first-one.trycloudflare.com   https://second-one.trycloudflare.com  http://127.0.0.1:8000
+admin  https://third-one.trycloudflare.com   -                                     http://127.0.0.1:9000
+```
+
+**Reload, don't restart.** Restarting `cfq-tunnel up` gives every tunnel a new address. `cfq-tunnel reload` (or `SIGHUP`, or `systemctl reload`) re-reads the file and restarts only the tunnels whose options changed, starts new ones and stops removed ones; the rest keep their addresses. A change under `[defaults]` restarts every tunnel it reaches. A file with a mistake in it is refused whole and nothing changes. `state_dir`, `log_dir`, `metrics_base` and `ipv4` are read once, at start.
+
+**Logs.** `up` prints every line with the tunnel's name, and also writes each tunnel's lines to its own file, which is what `logs` reads. Files rotate at 1 MB and three old ones are kept.
+
+**One tunnel's trouble stays its own.** Each tunnel has its own `cloudflared` and its own watchdog thread. If a watchdog fails, it is logged and started again without touching the others. What they do share is the `cfq-tunnel up` process: if that is killed, every tunnel gets a new address, so run it [as a service](#running-as-a-service) and leave it running.
+
+**Where the files are.** State, logs and a pid file live in a directory per config file under `~/.local/state/cfq-tunnel/`, or in `state_dir` and `log_dir`; a relative path there is relative to the config file. `list`, `logs` and `reload` find it from the same config file, run as the same user. When the service runs as another user, set `state_dir` and `log_dir` in the file to paths both can reach.
+
 ## Running as a Service
 
 ```bash
@@ -236,6 +284,15 @@ journalctl -u my-api-tunnel -f
 ```
 
 Restarting the service gives the tunnel a new address, so leave it alone during routine deploys of your app; cfq-tunnel only needs a restart when its own options change.
+
+For a [config file](#several-tunnels), the unit runs `cfq-tunnel up` and `systemctl reload` applies edits without disturbing unchanged tunnels:
+
+```bash
+cfq-tunnel systemd --name tunnels --env-file /etc/cfq-tunnel/env --config /etc/cfq-tunnel/cfq-tunnel.toml \
+  | sudo tee /etc/systemd/system/tunnels.service
+sudo systemctl daemon-reload && sudo systemctl enable --now tunnels
+sudo systemctl reload tunnels        # after editing the file
+```
 
 ## Frontend on Vercel
 
@@ -256,7 +313,7 @@ These all happened in production.
 - **A tunnel that just died says 502, not 530.** For the first seconds after `cloudflared` is killed, Cloudflare holds a request for about 5 seconds and answers 502, the same status as when your service is down. The 530 comes later. A proxy that only fails over on 530 lets those requests through as errors.
 - **Cloudflare limits how fast you can create quick tunnels.** After about fifteen new tunnels in half an hour from one address, `cloudflared` failed with `quick tunnel provisioning failed with status 429` and kept failing for at least fifteen minutes. A running tunnel is not affected, but a dead one can't be replaced until the limit lifts. cfq-tunnel says so in its log and then asks only once every 5 minutes. Don't restart it in a loop.
 - **Hot standby trades the metrics ports.** With `--standby`, the active tunnel can be on either port after a switch. Use `cfq-tunnel status` or `--write-file`, not the metrics endpoint.
-- **Two tunnels, one metrics port.** Each `cloudflared` on a machine needs its own `--metrics` port, because that is where cfq-tunnel reads the hostname. If the port is taken, cfq-tunnel logs an error and keeps trying instead of publishing the other tunnel's address.
+- **Two tunnels, one metrics port.** `cfq-tunnel up` assigns ports itself. When you run tunnels separately, each `cloudflared` on a machine needs its own `--metrics` port, because that is where cfq-tunnel reads the hostname. If the port is taken, cfq-tunnel logs an error and keeps trying instead of publishing the other tunnel's address.
 - **Quick tunnels are best-effort.** Cloudflare describes them as intended for testing and development, with no uptime guarantee and some [limitations](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). When you have a domain on Cloudflare, a named tunnel gives you a fixed address and you won't need this.
 
 ## Development & Testing

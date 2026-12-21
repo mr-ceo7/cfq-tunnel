@@ -1,13 +1,15 @@
-"""Command line: run the watchdog, show the current address, or print a systemd unit."""
+"""Command line: run one tunnel or a config file of them, show addresses and logs, or print a systemd unit."""
 
 import argparse
+import json
 import logging
 import os
 import shlex
 import signal
 import sys
 
-from cfq_tunnel import __version__, cloudflared, state
+from cfq_tunnel import __version__, cloudflared, config as config_file, logs, state
+from cfq_tunnel.manager import AlreadyRunning, Manager, signal_reload
 from cfq_tunnel.publishers import Command, EdgeConfig, File, Webhook
 from cfq_tunnel.watchdog import Settings, Watchdog, force_ipv4
 
@@ -112,6 +114,165 @@ def add_run_arguments(parser, url_required=True):
                      help="shell command run with $CFQ_URL / $CFQ_HOSTNAME / {url} (repeatable)")
 
 
+def tunnel_setup(args, origin):
+    """(settings, publishers) for parsed run options; ValueError when they don't add up."""
+    publishers = build_publishers(args)
+    settings = Settings(origin=origin, health_path=args.health_path, interval=args.interval,
+                        failures=args.failures, metrics=args.metrics, binary=args.cloudflared,
+                        standby_metrics=standby_metrics(args),
+                        state_file=args.state_file or state.default_path(args.metrics),
+                        settle_timeout=args.settle_timeout)
+    return settings, publishers
+
+
+# -- config files ---------------------------------------------------------------------------
+
+class _OptionsParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+NOT_PER_TUNNEL = {"state_file": "set state_dir at the top of the file", "ipv4": "set ipv4 at the top of the file"}
+
+
+def options_to_args(options):
+    """
+    A tunnel's options from a config file, parsed as the `run` options they are named after
+    (health_path = "/x" is --health-path /x), so both accept exactly the same things.
+    """
+    parser = _OptionsParser(add_help=False)
+    add_run_arguments(parser)
+    actions = {action.dest: action for action in parser._actions}
+    options = dict(options)
+    port, url = options.pop("port", None), options.pop("url", None)
+    if (port is None) == (url is None):
+        raise ValueError("needs either port or url")
+    if port is not None:
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+            raise ValueError(f"port must be a number from 1 to 65535, not {port!r}")
+        url = str(port)
+    elif not isinstance(url, str) or not url:
+        raise ValueError("url must be text")
+    origin = normalize_target_url(url)
+    argv = [f"--url={origin}"]
+    for key, value in options.items():
+        dest = key.replace("-", "_")
+        if dest in NOT_PER_TUNNEL:
+            raise ValueError(f"{key} can't be set per tunnel: {NOT_PER_TUNNEL[dest]}")
+        action = actions.get(dest)
+        if action is None:
+            raise ValueError(f"unknown setting {key!r}")
+        flag = action.option_strings[0]
+        if isinstance(action, argparse._StoreTrueAction):
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} must be true or false")
+            if value:
+                argv.append(flag)
+            continue
+        repeatable = isinstance(action, argparse._AppendAction)
+        for item in value if repeatable and isinstance(value, list) else [value]:
+            if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+                raise ValueError(f"{key} must be text or a number" + (", or a list of them" if repeatable else ""))
+            if dest == "file_mode" and not isinstance(item, str):
+                raise ValueError('file_mode must be text, such as "0640"')
+            argv.append(f"{flag}={item}")
+    args = parser.parse_args(argv)
+    args.url = origin
+    return args
+
+
+def config_check(options):
+    args = options_to_args(options)
+    tunnel_setup(args, args.url)
+
+
+def config_setup(options, metrics, state_file):
+    """What the manager needs to run one tunnel. `metrics` is the address it picked, None if the file names one."""
+    args = options_to_args(options)
+    if metrics:
+        args.metrics = metrics
+    args.state_file = state_file
+    return tunnel_setup(args, args.url)
+
+
+def load_config(args, check=config_check):
+    try:
+        return config_file.load(config_file.find(args.config), check)
+    except config_file.ConfigError as exc:
+        sys.exit(f"cfq-tunnel: {exc}")
+
+
+def cmd_up(args):
+    try:
+        manager = Manager(config_file.find(args.config), config_check, config_setup)
+    except config_file.ConfigError as exc:
+        sys.exit(f"cfq-tunnel: {exc}")
+    if manager.config.ipv4:
+        force_ipv4()
+    signal.signal(signal.SIGTERM, manager.stop)
+    signal.signal(signal.SIGINT, manager.stop)
+    signal.signal(signal.SIGHUP, manager.request_reload)
+    try:
+        manager.run()
+    except AlreadyRunning as exc:
+        sys.exit(f"cfq-tunnel: {exc}")
+
+
+def cmd_reload(args):
+    config = load_config(args)  # a file with mistakes is refused here, where the mistake can be read
+    try:
+        pid = signal_reload(config)
+    except LookupError as exc:
+        sys.exit(f"cfq-tunnel: {exc}")
+    print(f"Asked cfq-tunnel up (pid {pid}) to reload {config.path}. Its log says what changed.")
+
+
+def cmd_list(args):
+    config = load_config(args, check=None)  # reading addresses needs no tokens
+    if args.name and args.name not in config.tunnels:
+        sys.exit(f"cfq-tunnel: no tunnel named {args.name!r} in {config.path} (there: {', '.join(config.tunnels)})")
+    rows = []
+    for name, options in config.tunnels.items():
+        url, standby_url = recorded_addresses(config.state_file(name))
+        origin = normalize_target_url(str(options.get("port") or options.get("url") or ""))
+        rows.append({"name": name, "url": url, "standby_url": standby_url, "origin": origin})
+    if args.name:
+        url = next(row["url"] for row in rows if row["name"] == args.name)
+        if not url:
+            print(f"{args.name} is not running", file=sys.stderr)
+            return 1
+        print(url)
+        return 0
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    table = [("NAME", "ADDRESS", "STANDBY", "SERVICE")]
+    table += [(row["name"], row["url"] or "not running", row["standby_url"] or "-", row["origin"]) for row in rows]
+    widths = [max(len(line[column]) for line in table) for column in range(4)]
+    for line in table:
+        print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
+    return 0
+
+
+def cmd_logs(args):
+    config = load_config(args, check=None)
+    if args.name not in config.tunnels:
+        sys.exit(f"cfq-tunnel: no tunnel named {args.name!r} in {config.path} (there: {', '.join(config.tunnels)})")
+    path = config.log_file(args.name)
+    if not os.path.exists(path):
+        sys.exit(f"cfq-tunnel: no log for {args.name} yet at {path}; has cfq-tunnel up been run?")
+
+    def write(line):
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+    try:
+        logs.tail(path, args.lines, args.follow, write)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def cmd_run(args):
     # Resolve target URL from either positional port_or_url or --url
     origin_url = getattr(args, "url", None)
@@ -127,14 +288,9 @@ def cmd_run(args):
     if args.ipv4:
         force_ipv4()
     try:
-        publishers = build_publishers(args)
-        spare = standby_metrics(args)
+        settings, publishers = tunnel_setup(args, origin_url)
     except ValueError as exc:
         sys.exit(f"cfq-tunnel: {exc}")
-    settings = Settings(origin=origin_url, health_path=args.health_path, interval=args.interval,
-                        failures=args.failures, metrics=args.metrics, binary=args.cloudflared, standby_metrics=spare,
-                        state_file=args.state_file or state.default_path(args.metrics),
-                        settle_timeout=args.settle_timeout)
     watchdog = Watchdog(settings, publishers)
     signal.signal(signal.SIGTERM, watchdog.stop)
     signal.signal(signal.SIGINT, watchdog.stop)
@@ -144,13 +300,19 @@ def cmd_run(args):
         sys.exit(f"cfq-tunnel: {exc}")
 
 
+def recorded_addresses(path):
+    """(url, standby_url) from a state file that is still true; ("", "") otherwise."""
+    record = state.read(path)
+    if record and cloudflared.hostname(record["metrics"]) == record["hostname"]:
+        return record["url"], record.get("standby_url") or ""
+    return "", ""
+
+
 def cmd_status(args):
     # The state file knows which tunnel is active. It is trusted only while that tunnel's cloudflared still
     # reports the same hostname: a file left behind by a killed run must not be believed.
-    record = state.read(args.state_file or state.default_path(args.metrics))
-    if record and cloudflared.hostname(record["metrics"]) == record["hostname"]:
-        url, standby_url = record["url"], record.get("standby_url") or ""
-    else:
+    url, standby_url = recorded_addresses(args.state_file or state.default_path(args.metrics))
+    if not url:
         host = cloudflared.hostname(args.metrics)
         url, standby_url = (f"https://{host}" if host else ""), ""
     if args.standby:
@@ -167,18 +329,25 @@ def cmd_status(args):
 
 
 def cmd_systemd(args, run_args):
-    if not run_args:
-        sys.exit("cfq-tunnel systemd: pass the run options after --, e.g. cfq-tunnel systemd -- --url http://127.0.0.1:8000")
     executable = os.path.abspath(sys.argv[0]) if os.path.basename(sys.argv[0]).startswith("cfq-tunnel") else "cfq-tunnel"
-
-    cmd_parts = expand_shorthand(run_args)
-    if cmd_parts[0].startswith("-"):
-        cmd_parts = ["run"] + cmd_parts
-    parsed = build_parser().parse_args(cmd_parts)  # exits with an explanation when the options are wrong
-    if parsed.command not in ("run", "http"):
-        sys.exit(f"cfq-tunnel systemd: a unit can only run 'run' or 'http', not '{parsed.command}'")
-    if not (parsed.url or getattr(parsed, "port_or_url", "")):
-        sys.exit("cfq-tunnel systemd: specify a port or URL to tunnel, e.g. cfq-tunnel systemd -- http 8000")
+    reload_line = []
+    if args.config:
+        if run_args:
+            sys.exit("cfq-tunnel systemd: give either --config or run options after --, not both")
+        cmd_parts = ["up", "--config", load_config(args).path]
+        reload_line = ["ExecReload=/bin/kill -HUP $MAINPID"]
+    elif not run_args:
+        sys.exit("cfq-tunnel systemd: pass --config FILE, or the run options after --, "
+                 "e.g. cfq-tunnel systemd -- --url http://127.0.0.1:8000")
+    else:
+        cmd_parts = expand_shorthand(run_args)
+        if cmd_parts[0].startswith("-"):
+            cmd_parts = ["run"] + cmd_parts
+        parsed = build_parser().parse_args(cmd_parts)  # exits with an explanation when the options are wrong
+        if parsed.command not in ("run", "http"):
+            sys.exit(f"cfq-tunnel systemd: a unit can only run 'run' or 'http', not '{parsed.command}'")
+        if not (parsed.url or getattr(parsed, "port_or_url", "")):
+            sys.exit("cfq-tunnel systemd: specify a port or URL to tunnel, e.g. cfq-tunnel systemd -- http 8000")
 
     lines = [
         "[Unit]",
@@ -193,6 +362,7 @@ def cmd_systemd(args, run_args):
         lines.append(f"EnvironmentFile=-{args.env_file}")
     lines += [
         f"ExecStart={executable} {' '.join(shlex.quote(a) for a in cmd_parts)}",
+        *reload_line,
         "Restart=always",
         "RestartSec=5",
         "",
@@ -226,7 +396,24 @@ def build_parser():
     status.add_argument("--metrics", default=DEFAULT_METRICS, help="the --metrics address the tunnel was run with")
     status.add_argument("--state-file", default="", metavar="PATH", help="the --state-file the tunnel was run with")
     status.add_argument("--standby", action="store_true", help="print the standby tunnel's URL instead")
-    unit = sub.add_parser("systemd", help="print a systemd unit; put the run options after --")
+
+    def config_option(command):
+        command.add_argument("-c", "--config", default="", metavar="FILE",
+                             help="config file (default: ./cfq-tunnel.toml, then ~/.config/cfq-tunnel/config.toml)")
+        return command
+
+    config_option(sub.add_parser("up", help="run every tunnel in a config file"))
+    config_option(sub.add_parser("reload", help="apply config file changes, restarting only the tunnels that changed"))
+    listing = config_option(sub.add_parser("list", help="show the tunnels in a config file and their addresses"))
+    listing.add_argument("name", nargs="?", default="", help="print only this tunnel's URL")
+    listing.add_argument("--json", action="store_true", help="print the table as JSON")
+    log_parser = config_option(sub.add_parser("logs", help="show one tunnel's log"))
+    log_parser.add_argument("name", help="tunnel name from the config file")
+    log_parser.add_argument("-n", "--lines", type=int, default=50, help="how many lines back to start (default: 50)")
+    log_parser.add_argument("-f", "--follow", action="store_true", help="keep printing new lines")
+
+    unit = sub.add_parser("systemd", help="print a systemd unit for --config FILE, or for the run options after --")
+    unit.add_argument("--config", default="", metavar="FILE", help="make the unit run `cfq-tunnel up` on this file")
     unit.add_argument("--name", default="cfq-tunnel")
     unit.add_argument("--user", default=os.environ.get("USER", "root"))
     unit.add_argument("--env-file", default="", help="EnvironmentFile for tokens (VERCEL_TOKEN, ...)")
@@ -242,11 +429,18 @@ def main(argv=None):
 
     args = build_parser().parse_args(expand_shorthand(argv))
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+    if args.command == "up":
+        logging.basicConfig(level=logging.INFO, handlers=[logs.console_handler(sys.stdout)])
+    else:
+        logging.basicConfig(level=logging.INFO, format=logs.FORMAT, stream=sys.stdout)
     if args.command in ("run", "http"):
         cmd_run(args)
-    elif args.command == "status":
-        sys.exit(cmd_status(args))
+    elif args.command == "up":
+        cmd_up(args)
+    elif args.command == "reload":
+        cmd_reload(args)
+    elif args.command in ("status", "list", "logs"):
+        sys.exit({"status": cmd_status, "list": cmd_list, "logs": cmd_logs}[args.command](args))
     else:
         cmd_systemd(args, run_args)
 
