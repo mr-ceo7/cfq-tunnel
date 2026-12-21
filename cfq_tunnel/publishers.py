@@ -1,4 +1,8 @@
-"""Places a new tunnel address can be published to. Each publisher's publish(url) returns True on success."""
+"""
+Places a new tunnel address can be published to. Each publisher's publish(url, standby_url) returns True on
+success. standby_url is None when no standby tunnel is in use, and "" while there is none that answers.
+Publishers with uses_standby are called again when only the standby address changes.
+"""
 
 import json
 import logging
@@ -23,18 +27,23 @@ class EdgeConfig:
 
     name = "vercel-edge-config"
     api = "https://api.vercel.com"
+    uses_standby = True
 
-    def __init__(self, config_id, token, key="api_origin", team_id=""):
+    def __init__(self, config_id, token, key="api_origin", team_id="", standby_key=""):
         if not config_id or not token:
             raise ValueError("Edge Config publishing needs a config id and a Vercel token")
         self.config_id, self.token, self.key, self.team_id = config_id, token, key, team_id
+        self.standby_key = standby_key or f"{key}_standby"
 
-    def publish(self, url):
+    def publish(self, url, standby_url=None):
+        items = [{"operation": "upsert", "key": self.key, "value": url}]
+        if standby_url is not None:  # in the same request, so readers never see a mismatched pair
+            items.append({"operation": "upsert", "key": self.standby_key, "value": standby_url})
         endpoint = f"{self.api}/v1/edge-config/{self.config_id}/items"
         if self.team_id:
             endpoint += f"?teamId={self.team_id}"
         try:
-            _request(endpoint, {"items": [{"operation": "upsert", "key": self.key, "value": url}]},
+            _request(endpoint, {"items": items},
                      {"Authorization": f"Bearer {self.token}"}, method="PATCH")
             return True
         except urllib.error.HTTPError as exc:
@@ -48,16 +57,20 @@ class Webhook:
     """POSTs {"url": ..., "hostname": ...} to an endpoint, with an optional bearer token."""
 
     name = "webhook"
+    uses_standby = True
 
     def __init__(self, endpoint, token=""):
         if not endpoint.startswith(("http://", "https://")):
             raise ValueError(f"webhook {endpoint!r} must start with http:// or https://")
         self.endpoint, self.token = endpoint, token
 
-    def publish(self, url):
+    def publish(self, url, standby_url=None):
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        body = {"url": url, "hostname": url.split("://", 1)[-1]}
+        if standby_url is not None:
+            body.update(standby_url=standby_url, standby_hostname=standby_url.split("://", 1)[-1])
         try:
-            status = _request(self.endpoint, {"url": url, "hostname": url.split("://", 1)[-1]}, headers)
+            status = _request(self.endpoint, body, headers)
             return 200 <= status < 300
         except urllib.error.HTTPError as exc:
             log.error("Webhook %s answered HTTP %s", self.endpoint, exc.code)
@@ -74,7 +87,7 @@ class File:
     def __init__(self, path, mode=0o644):
         self.path, self.mode = os.path.expanduser(path), mode
 
-    def publish(self, url):
+    def publish(self, url, standby_url=None):
         directory = os.path.dirname(os.path.abspath(self.path))
         try:
             os.makedirs(directory, exist_ok=True)
@@ -96,8 +109,10 @@ class Command:
     def __init__(self, command, timeout=60):
         self.command, self.timeout = command, timeout
 
-    def publish(self, url):
-        env = {**os.environ, "CFQ_URL": url, "CFQ_HOSTNAME": url.split("://", 1)[-1]}
+    def publish(self, url, standby_url=None):
+        standby_url = standby_url or ""
+        env = {**os.environ, "CFQ_URL": url, "CFQ_HOSTNAME": url.split("://", 1)[-1],
+               "CFQ_STANDBY_URL": standby_url, "CFQ_STANDBY_HOSTNAME": standby_url.split("://", 1)[-1]}
         try:
             result = subprocess.run(self.command.replace("{url}", url), shell=True, env=env,
                                     capture_output=True, text=True, timeout=self.timeout)

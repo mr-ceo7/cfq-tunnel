@@ -19,6 +19,7 @@ It came out of running a FastAPI backend on a home server behind a Vercel fronte
 - [Quick Start](#quick-start)
 - [Commands](#commands)
 - [Publishing the Address](#publishing-the-address)
+- [Hot Standby](#hot-standby)
 - [Running as a Service](#running-as-a-service)
 - [Frontend on Vercel](#frontend-on-vercel)
 - [Things That Bite](#things-that-bite)
@@ -41,7 +42,7 @@ A named tunnel fixes the address but needs a domain on Cloudflare's DNS. cfq-tun
 
 1. Starts `cloudflared tunnel --url <origin>` with its metrics server on a known port.
 2. Reads the assigned hostname from `cloudflared`'s `/quicktunnel` metrics endpoint.
-3. Waits until the new hostname actually answers (usually seconds, sometimes many minutes). One that stays silent for 30 minutes (`--settle-timeout`) is never published: the previous address stays in place and a fresh tunnel is tried, after 5 seconds at first and up to 5 minutes when launches keep failing. If your service is down, it waits for the service instead.
+3. Waits until the new hostname actually answers, three checks in a row (usually seconds, sometimes many minutes). One that stays silent for 30 minutes (`--settle-timeout`) is never published: the previous address stays in place and a fresh tunnel is tried, after 5 seconds at first and up to 5 minutes when launches keep failing. If your service is down, it waits for the service instead.
 4. Publishes `https://<host>.trycloudflare.com` to every configured target. A target that fails is retried on the next pass; the others aren't run again.
 5. Every 15 seconds, requests your health path through the tunnel. Anything below 500 counts as up; Cloudflare answers 502/530 when the tunnel is gone.
 6. When a check fails, requests the same path from your service directly. If the service itself is down, the tunnel and its address are kept until it is back.
@@ -130,14 +131,19 @@ Runs a tunnel pointing to a local port or URL (e.g. `cfq-tunnel http 3000` or `c
 | `--failures N` | `3` | Failed checks in a row before a fresh tunnel |
 | `--settle-timeout SECONDS` | `1800` | How long a new address may take to answer before another tunnel is tried |
 | `--metrics HOST:PORT` | `127.0.0.1:20242` | `cloudflared` metrics address. **Use a different port per tunnel on one machine** |
+| `--standby` | off | Keep a second tunnel running; see [Hot Standby](#hot-standby) |
+| `--standby-metrics HOST:PORT` | `--metrics` port + 1 | The standby tunnel's metrics address |
+| `--state-file PATH` | `~/.local/state/cfq-tunnel/<metrics>.json` | Where the active address is recorded for `status` |
 | `--cloudflared PATH` | from `PATH` | |
 | `--ipv4` | off | Resolve over IPv4 only for health checks (see [Things That Bite](#things-that-bite)) |
 
 Publishing options are below.
 
-### `cfq-tunnel status [--metrics HOST:PORT]`
+### `cfq-tunnel status [--metrics HOST:PORT] [--standby]`
 
-Prints the current tunnel URL, or exits 1 when no tunnel answers on that metrics port.
+Prints the current tunnel URL, or exits 1 when there is none. `--standby` prints the standby tunnel's URL instead.
+
+`status` reads the state file that `run` keeps (and removes on exit), so pass the same `--metrics` or `--state-file` as the run, as the same user. Run as another user, it falls back to asking `cloudflared` on the metrics port, which is right without a standby and can name the wrong tunnel with one; give `--state-file` a shared path in that case.
 
 ### `cfq-tunnel systemd [--name N] [--user U] [--env-file F] -- <run options>`
 
@@ -163,7 +169,7 @@ Upserts the item `api_origin` (or your key) with the URL. Reading Edge Config fr
 CFQ_WEBHOOK_TOKEN=s3cret cfq-tunnel run --url http://127.0.0.1:8000 --webhook https://example.com/tunnel-address
 ```
 
-POSTs `{"url": "https://<host>.trycloudflare.com", "hostname": "<host>.trycloudflare.com"}`, with `Authorization: Bearer $CFQ_WEBHOOK_TOKEN` when set. Any 2xx counts as delivered. [`examples/webhook_receiver.py`](examples/webhook_receiver.py) is a FastAPI receiver.
+POSTs `{"url": "https://<host>.trycloudflare.com", "hostname": "<host>.trycloudflare.com"}`, with `Authorization: Bearer $CFQ_WEBHOOK_TOKEN` when set. Any 2xx counts as delivered. With `--standby` the body also carries `standby_url` and `standby_hostname`. [`examples/webhook_receiver.py`](examples/webhook_receiver.py) is a FastAPI receiver.
 
 ### File
 
@@ -180,7 +186,41 @@ cfq-tunnel run --url https://localhost:443 \
   --on-change 'sed -i "s#PUBLIC_URL=.*#PUBLIC_URL=$CFQ_URL#" /srv/app/.env && docker restart app'
 ```
 
-Runs through the shell with `CFQ_URL` and `CFQ_HOSTNAME` set, and `{url}` replaced in the command. A non-zero exit counts as a failed publish and is retried. Hooks time out after 60 seconds.
+Runs through the shell with `CFQ_URL` and `CFQ_HOSTNAME` set (plus `CFQ_STANDBY_URL` and `CFQ_STANDBY_HOSTNAME` with `--standby`), and `{url}` replaced in the command. A non-zero exit counts as a failed publish and is retried. Hooks time out after 60 seconds.
+
+## Hot Standby
+
+A fresh quick tunnel is not usable the moment it starts: its hostname has to appear in DNS first. That usually takes seconds, and has taken a quarter of an hour. With one tunnel, that wait is your downtime whenever the tunnel dies.
+
+```bash
+cfq-tunnel http 8000 --standby --edge-config ecfg_xxxxxxxx --vercel-team team_xxxxxxxx
+```
+
+`--standby` keeps a second quick tunnel to the same service running and checked. When the active tunnel dies, cfq-tunnel publishes the standby's address, which already answers, and starts a new standby behind it.
+
+```text
+22:10:53 INFO Starting a quick tunnel to http://127.0.0.1:8000
+22:11:05 INFO Published https://first-one.trycloudflare.com to vercel-edge-config
+22:11:05 INFO Starting a standby tunnel
+22:11:20 INFO Standby tunnel ready at https://second-one.trycloudflare.com
+22:11:20 INFO Published https://first-one.trycloudflare.com (standby https://second-one.trycloudflare.com) to vercel-edge-config
+   ...
+03:40:02 WARNING cloudflared exited with 1
+03:40:02 INFO Switching to the standby tunnel at https://second-one.trycloudflare.com
+03:40:02 INFO Published https://second-one.trycloudflare.com to vercel-edge-config
+03:40:02 INFO Starting a standby tunnel
+```
+
+**Who gets the standby address.** Edge Config and webhooks receive both addresses, and again whenever the standby changes: Edge Config in the item `api_origin_standby` (`--edge-config-standby-key`), written in the same request as `api_origin`; webhooks as `standby_url`. The value is an empty string while no standby is ready. Files and shell hooks are about the active address only and are not rerun for a standby change, though a hook can read `$CFQ_STANDBY_URL` when it does run.
+
+**Failing over without waiting for cfq-tunnel.** cfq-tunnel needs 3 failed checks, 45 seconds by default, to call a silent tunnel dead. A client that knows both addresses doesn't have to wait: [`examples/vercel-middleware.js`](examples/vercel-middleware.js) retries on the standby the moment the active address answers 530 or not at all. For GET, HEAD and OPTIONS it also retries on a 502, because that is what a tunnel answers in its first seconds after dying; other methods get the 502 back, since the request may already have reached your service.
+
+**What it costs and what it can't do.**
+
+- Two `cloudflared` processes and two metrics ports per service: `--metrics` and the port after it, unless you set `--standby-metrics`. Leave a gap when numbering ports for several services.
+- After a switch, the tunnels have traded metrics ports. Ask `cfq-tunnel status` for the address, not `cloudflared`'s metrics endpoint.
+- Both tunnels run on one machine over one connection. A power cut or a network drop takes both; the standby covers a tunnel dying, not the host.
+- If the active tunnel dies before the standby has ever answered, the standby is promoted anyway and cfq-tunnel waits for it as it would for any new tunnel.
 
 ## Running as a Service
 
@@ -199,11 +239,11 @@ Restarting the service gives the tunnel a new address, so leave it alone during 
 
 ## Frontend on Vercel
 
-[`examples/vercel-middleware.js`](examples/vercel-middleware.js) is a Routing Middleware for any framework on Vercel. It proxies `/api` and `/auth` to the address in Edge Config, so the browser only ever talks to your Vercel domain and cookies stay first-party. It caches the address for 30 seconds and, when a request fails because the tunnel moved, reads Edge Config again and retries once. During a tunnel change, visitors see a 503 for roughly 20 to 40 seconds.
+[`examples/vercel-middleware.js`](examples/vercel-middleware.js) is a Routing Middleware for any framework on Vercel. It proxies `/api` and `/auth` to the address in Edge Config, so the browser only ever talks to your Vercel domain and cookies stay first-party. It caches the addresses for 30 seconds. When a request fails because the tunnel is gone, it retries on the standby address if cfq-tunnel runs with [`--standby`](#hot-standby), then reads Edge Config again (at most once every 5 seconds) and retries on whatever is new. Without a standby, visitors see a 503 during a tunnel change until the new address is live.
 
 Set `EDGE_CONFIG` (the store's connection string, created from a read token) in the Vercel project.
 
-**WebSockets.** Vercel cannot proxy them, so browsers have to connect to the tunnel itself. Have your backend read the address from `cloudflared`'s metrics endpoint and hand it to the client, as in [`examples/fastapi_ws_url.py`](examples/fastapi_ws_url.py). A WebSocket opened directly on the tunnel does not carry your frontend's cookies, so authenticate it with a short-lived ticket from an API call.
+**WebSockets.** Vercel cannot proxy them, so browsers have to connect to the tunnel itself. Have your backend read the address from a file kept by `--write-file` and hand it to the client, as in [`examples/fastapi_ws_url.py`](examples/fastapi_ws_url.py). A WebSocket opened directly on the tunnel does not carry your frontend's cookies, so authenticate it with a short-lived ticket from an API call.
 
 ## Things That Bite
 
@@ -213,6 +253,9 @@ These all happened in production.
 - **Your 502s become Cloudflare's 502 page.** When your service itself answers 502, Cloudflare replaces the body with its own HTML error page and your JSON error message is lost. Use 422 or 503 for upstream failures.
 - **Fresh hostnames don't resolve straight away.** It usually takes a few seconds, but in December 2026 Cloudflare took [minutes to create the DNS records](https://github.com/cloudflare/cloudflared/issues/1835). Restarting only begins the wait again. cfq-tunnel waits up to 30 minutes for a new address to answer, publishes it only once it does, and then needs 3 failures in a row before giving up on a tunnel. The machine running cfq-tunnel therefore has to be able to reach its own tunnel address.
 - **IPv6 on home networks.** Some networks resolve the tunnel over IPv6 but can't route it, which makes a healthy tunnel look dead. `--ipv4` keeps the health checks on IPv4.
+- **A tunnel that just died says 502, not 530.** For the first seconds after `cloudflared` is killed, Cloudflare holds a request for about 5 seconds and answers 502, the same status as when your service is down. The 530 comes later. A proxy that only fails over on 530 lets those requests through as errors.
+- **Cloudflare limits how fast you can create quick tunnels.** After about fifteen new tunnels in half an hour from one address, `cloudflared` failed with `quick tunnel provisioning failed with status 429` and kept failing for at least fifteen minutes. A running tunnel is not affected, but a dead one can't be replaced until the limit lifts. cfq-tunnel says so in its log and then asks only once every 5 minutes. Don't restart it in a loop.
+- **Hot standby trades the metrics ports.** With `--standby`, the active tunnel can be on either port after a switch. Use `cfq-tunnel status` or `--write-file`, not the metrics endpoint.
 - **Two tunnels, one metrics port.** Each `cloudflared` on a machine needs its own `--metrics` port, because that is where cfq-tunnel reads the hostname. If the port is taken, cfq-tunnel logs an error and keeps trying instead of publishing the other tunnel's address.
 - **Quick tunnels are best-effort.** Cloudflare describes them as intended for testing and development, with no uptime guarantee and some [limitations](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). When you have a domain on Cloudflare, a named tunnel gives you a fixed address and you won't need this.
 

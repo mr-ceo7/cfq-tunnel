@@ -7,7 +7,7 @@ import shlex
 import signal
 import sys
 
-from cfq_tunnel import __version__, cloudflared
+from cfq_tunnel import __version__, cloudflared, state
 from cfq_tunnel.publishers import Command, EdgeConfig, File, Webhook
 from cfq_tunnel.watchdog import Settings, Watchdog, force_ipv4
 
@@ -35,6 +35,22 @@ def file_mode(text):
     return mode
 
 
+def standby_metrics(args):
+    """The standby tunnel's metrics address, "" when --standby wasn't asked for."""
+    if not (args.standby or args.standby_metrics):
+        return ""
+    address = args.standby_metrics
+    if not address:
+        host, _, port = args.metrics.rpartition(":")
+        try:
+            address = f"{host}:{int(port) + 1}"
+        except ValueError:
+            raise ValueError(f"--metrics {args.metrics!r} has no port number") from None
+    if address == args.metrics:
+        raise ValueError("--standby-metrics must differ from --metrics: each tunnel needs its own")
+    return address
+
+
 def _env(name):
     return os.environ.get(name, "") if name else ""
 
@@ -43,7 +59,8 @@ def build_publishers(args):
     publishers = []
     if args.edge_config:
         publishers.append(EdgeConfig(args.edge_config, _env(args.vercel_token_env), key=args.edge_config_key,
-                                     team_id=args.vercel_team or _env("VERCEL_TEAM_ID")))
+                                     team_id=args.vercel_team or _env("VERCEL_TEAM_ID"),
+                                     standby_key=args.edge_config_standby_key))
     for endpoint in args.webhook or []:
         publishers.append(Webhook(endpoint, _env(args.webhook_token_env)))
     for path in args.write_file or []:
@@ -68,11 +85,20 @@ def add_run_arguments(parser, url_required=True):
                         help="how long a new address may take to answer before trying another tunnel (default: 1800)")
     parser.add_argument("--metrics", default=DEFAULT_METRICS,
                         help=f"cloudflared metrics address; unique per tunnel (default: {DEFAULT_METRICS})")
+    parser.add_argument("--standby", action="store_true",
+                        help="keep a second tunnel running and switch to it when the active one dies")
+    parser.add_argument("--standby-metrics", default="", metavar="HOST:PORT",
+                        help="metrics address of the standby tunnel (default: the --metrics port plus one)")
+    parser.add_argument("--state-file", default="", metavar="PATH",
+                        help="where the active address is recorded for `status` "
+                             "(default: ~/.local/state/cfq-tunnel/<metrics address>.json)")
     parser.add_argument("--cloudflared", default="", help="path to cloudflared (default: from PATH)")
     parser.add_argument("--ipv4", action="store_true", help="resolve over IPv4 only for health checks")
     pub = parser.add_argument_group("publishing a new address")
     pub.add_argument("--edge-config", metavar="ID", help="Vercel Edge Config id (ecfg_...) to upsert the URL into")
     pub.add_argument("--edge-config-key", default="api_origin", help="Edge Config item key (default: api_origin)")
+    pub.add_argument("--edge-config-standby-key", default="", metavar="KEY",
+                     help="Edge Config item key for the standby address (default: the item key plus _standby)")
     pub.add_argument("--vercel-team", default="", help="Vercel team id, if the Edge Config belongs to a team")
     pub.add_argument("--vercel-token-env", default="VERCEL_TOKEN",
                      help="environment variable holding the Vercel token (default: VERCEL_TOKEN)")
@@ -102,10 +128,12 @@ def cmd_run(args):
         force_ipv4()
     try:
         publishers = build_publishers(args)
+        spare = standby_metrics(args)
     except ValueError as exc:
         sys.exit(f"cfq-tunnel: {exc}")
     settings = Settings(origin=origin_url, health_path=args.health_path, interval=args.interval,
-                        failures=args.failures, metrics=args.metrics, binary=args.cloudflared,
+                        failures=args.failures, metrics=args.metrics, binary=args.cloudflared, standby_metrics=spare,
+                        state_file=args.state_file or state.default_path(args.metrics),
                         settle_timeout=args.settle_timeout)
     watchdog = Watchdog(settings, publishers)
     signal.signal(signal.SIGTERM, watchdog.stop)
@@ -117,11 +145,24 @@ def cmd_run(args):
 
 
 def cmd_status(args):
-    host = cloudflared.hostname(args.metrics)
-    if not host:
+    # The state file knows which tunnel is active. It is trusted only while that tunnel's cloudflared still
+    # reports the same hostname: a file left behind by a killed run must not be believed.
+    record = state.read(args.state_file or state.default_path(args.metrics))
+    if record and cloudflared.hostname(record["metrics"]) == record["hostname"]:
+        url, standby_url = record["url"], record.get("standby_url") or ""
+    else:
+        host = cloudflared.hostname(args.metrics)
+        url, standby_url = (f"https://{host}" if host else ""), ""
+    if args.standby:
+        if not standby_url:
+            print("No standby tunnel is ready", file=sys.stderr)
+            return 1
+        print(standby_url)
+        return 0
+    if not url:
         print(f"No quick tunnel answering on {args.metrics}", file=sys.stderr)
         return 1
-    print(f"https://{host}")
+    print(url)
     return 0
 
 
@@ -182,7 +223,9 @@ def build_parser():
     add_run_arguments(sub.add_parser("run", help="run the tunnel and the watchdog"))
 
     status = sub.add_parser("status", help="print the current tunnel URL")
-    status.add_argument("--metrics", default=DEFAULT_METRICS)
+    status.add_argument("--metrics", default=DEFAULT_METRICS, help="the --metrics address the tunnel was run with")
+    status.add_argument("--state-file", default="", metavar="PATH", help="the --state-file the tunnel was run with")
+    status.add_argument("--standby", action="store_true", help="print the standby tunnel's URL instead")
     unit = sub.add_parser("systemd", help="print a systemd unit; put the run options after --")
     unit.add_argument("--name", default="cfq-tunnel")
     unit.add_argument("--user", default=os.environ.get("USER", "root"))
