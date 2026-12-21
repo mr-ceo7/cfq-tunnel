@@ -24,6 +24,8 @@ edge_config = "ecfg_xxxxxxxx"   # the token still comes from the environment: VE
 vercel_team = "team_xxxxxxxx"
 edge_config_key = "api_origin"
 write_file = "/run/my-app/api-url"
+protect = true                  # only requests carrying $CFQ_ORIGIN_SECRET in X-Tunnel-Secret get through
+open_path = ["/ws"]             # except these, for browser WebSockets; they must check a ticket themselves
 
 [tunnels.admin]
 url = "http://127.0.0.1:9000"

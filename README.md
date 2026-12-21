@@ -21,6 +21,7 @@ It came out of running a FastAPI backend on a home server behind a Vercel fronte
 - [Publishing the Address](#publishing-the-address)
 - [Hot Standby](#hot-standby)
 - [Several Tunnels](#several-tunnels)
+- [Origin Protection](#origin-protection)
 - [Running as a Service](#running-as-a-service)
 - [Frontend on Vercel](#frontend-on-vercel)
 - [Things That Bite](#things-that-bite)
@@ -133,6 +134,7 @@ Runs a tunnel pointing to a local port or URL (e.g. `cfq-tunnel http 3000` or `c
 | `--settle-timeout SECONDS` | `1800` | How long a new address may take to answer before another tunnel is tried |
 | `--metrics HOST:PORT` | `127.0.0.1:20242` | `cloudflared` metrics address. **Use a different port per tunnel on one machine** |
 | `--standby` | off | Keep a second tunnel running; see [Hot Standby](#hot-standby) |
+| `--protect` | off | Only pass requests that carry a shared secret; see [Origin Protection](#origin-protection) |
 | `--standby-metrics HOST:PORT` | `--metrics` port + 1 | The standby tunnel's metrics address |
 | `--state-file PATH` | `~/.local/state/cfq-tunnel/<metrics>.json` | Where the active address is recorded for `status` |
 | `--cloudflared PATH` | from `PATH` | |
@@ -270,6 +272,36 @@ admin  https://third-one.trycloudflare.com   -                                  
 
 **Where the files are.** State, logs and a pid file live in a directory per config file under `~/.local/state/cfq-tunnel/`. `list`, `logs` and `reload` find it from the same config file, run as the same user. When the service runs as another user, set `state_dir` and `log_dir` in the file to paths both can reach.
 
+## Origin Protection
+
+A quick tunnel's address is public. Anyone who learns it can call your service directly and walk around whatever stands in front of it: the Vercel proxy, its auth, its rate limits.
+
+```bash
+export CFQ_ORIGIN_SECRET="$(openssl rand -hex 32)"     # and the same value as TUNNEL_SECRET in the Vercel project
+cfq-tunnel http 8000 --protect --open-path /ws
+```
+
+With `--protect`, cfq-tunnel puts a small gate between `cloudflared` and your service. A request gets through only if it carries the secret in the `X-Tunnel-Secret` header; everything else is answered `403` and never reaches your service. [`examples/vercel-middleware.js`](examples/vercel-middleware.js) adds the header when `TUNNEL_SECRET` is set, so the secret travels from Vercel to your machine and is never sent to a browser. The gate removes the header before passing a request on.
+
+| Option | Default | |
+|---|---|---|
+| `--protect` | off | Turn the gate on |
+| `--secret-env NAME` | `CFQ_ORIGIN_SECRET` | Environment variable holding the secret (at least 16 characters) |
+| `--secret-header NAME` | `X-Tunnel-Secret` | Header that has to carry it |
+| `--open-path PATH` | none | A path that needs no secret, with everything under it. Repeatable |
+
+In a [config file](#several-tunnels): `protect = true`, `open_path = ["/ws"]`.
+
+**Open paths are for clients that can't send headers.** A browser can't add a header to a WebSocket, so a WebSocket opened on the tunnel itself needs its path listed. An open path is open to the whole internet: authenticate it yourself, as with the short-lived ticket described under [Frontend on Vercel](#frontend-on-vercel). A request counts as being on an open path only when its path is written plainly; anything with `..`, `//`, `;` or encoded slashes needs the secret.
+
+**What the gate does and doesn't do.**
+
+- It reads the request head and then copies bytes both ways untouched: streaming responses, uploads and WebSockets work as before.
+- Each connection from `cloudflared` carries one request, on one thread, with at most 512 at a time. That is one more local hop per request; for a busy service, check the header in the service itself instead and skip `--protect`.
+- cfq-tunnel's own health checks carry the secret, and its direct check of your service goes around the gate.
+- Refused requests are counted in the log, at most one line a minute.
+- The secret is a shared password, not per-user auth. Rotate it by changing both environment variables and restarting cfq-tunnel, which also changes the tunnel's address.
+
 ## Running as a Service
 
 ```bash
@@ -298,7 +330,7 @@ sudo systemctl reload tunnels        # after editing the file
 
 [`examples/vercel-middleware.js`](examples/vercel-middleware.js) is a Routing Middleware for any framework on Vercel. It proxies `/api` and `/auth` to the address in Edge Config, so the browser only ever talks to your Vercel domain and cookies stay first-party. It caches the addresses for 30 seconds. When a request fails because the tunnel is gone, it retries on the standby address if cfq-tunnel runs with [`--standby`](#hot-standby), then reads Edge Config again (at most once every 5 seconds) and retries on whatever is new. Without a standby, visitors see a 503 during a tunnel change until the new address is live.
 
-Set `EDGE_CONFIG` (the store's connection string, created from a read token) in the Vercel project.
+Set `EDGE_CONFIG` (the store's connection string, created from a read token) in the Vercel project, and `TUNNEL_SECRET` when you use [`--protect`](#origin-protection).
 
 **WebSockets.** Vercel cannot proxy them, so browsers have to connect to the tunnel itself. Have your backend read the address from a file kept by `--write-file` and hand it to the client, as in [`examples/fastapi_ws_url.py`](examples/fastapi_ws_url.py). A WebSocket opened directly on the tunnel does not carry your frontend's cookies, so authenticate it with a short-lived ticket from an API call.
 
