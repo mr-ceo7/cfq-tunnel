@@ -24,6 +24,17 @@ def normalize_target_url(target: str) -> str:
     return target
 
 
+def file_mode(text):
+    """An octal permission such as 0644 or 640."""
+    try:
+        mode = int(text, 8)
+    except ValueError:
+        mode = -1
+    if not 0 <= mode <= 0o777:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an octal mode such as 0644")
+    return mode
+
+
 def _env(name):
     return os.environ.get(name, "") if name else ""
 
@@ -36,7 +47,7 @@ def build_publishers(args):
     for endpoint in args.webhook or []:
         publishers.append(Webhook(endpoint, _env(args.webhook_token_env)))
     for path in args.write_file or []:
-        publishers.append(File(path))
+        publishers.append(File(path, args.file_mode))
     for command in args.on_change or []:
         publishers.append(Command(command))
     return publishers
@@ -53,6 +64,8 @@ def add_run_arguments(parser, url_required=True):
     parser.add_argument("--health-path", default="/", help="path checked through the tunnel (default: /)")
     parser.add_argument("--interval", type=float, default=15, help="seconds between health checks (default: 15)")
     parser.add_argument("--failures", type=int, default=3, help="failed checks before a fresh tunnel (default: 3)")
+    parser.add_argument("--settle-timeout", type=float, default=1800, metavar="SECONDS",
+                        help="how long a new address may take to answer before trying another tunnel (default: 1800)")
     parser.add_argument("--metrics", default=DEFAULT_METRICS,
                         help=f"cloudflared metrics address; unique per tunnel (default: {DEFAULT_METRICS})")
     parser.add_argument("--cloudflared", default="", help="path to cloudflared (default: from PATH)")
@@ -67,6 +80,8 @@ def add_run_arguments(parser, url_required=True):
     pub.add_argument("--webhook-token-env", default="CFQ_WEBHOOK_TOKEN",
                      help="environment variable with a bearer token for webhooks (default: CFQ_WEBHOOK_TOKEN)")
     pub.add_argument("--write-file", action="append", metavar="PATH", help="write the URL to this file (repeatable)")
+    pub.add_argument("--file-mode", type=file_mode, default=0o644, metavar="MODE",
+                     help="permissions of the files written by --write-file (default: 0644)")
     pub.add_argument("--on-change", action="append", metavar="CMD",
                      help="shell command run with $CFQ_URL / $CFQ_HOSTNAME / {url} (repeatable)")
 
@@ -90,11 +105,15 @@ def cmd_run(args):
     except ValueError as exc:
         sys.exit(f"cfq-tunnel: {exc}")
     settings = Settings(origin=origin_url, health_path=args.health_path, interval=args.interval,
-                        failures=args.failures, metrics=args.metrics, binary=args.cloudflared)
+                        failures=args.failures, metrics=args.metrics, binary=args.cloudflared,
+                        settle_timeout=args.settle_timeout)
     watchdog = Watchdog(settings, publishers)
     signal.signal(signal.SIGTERM, watchdog.stop)
     signal.signal(signal.SIGINT, watchdog.stop)
-    watchdog.run()
+    try:
+        watchdog.run()
+    except cloudflared.CannotRun as exc:
+        sys.exit(f"cfq-tunnel: {exc}")
 
 
 def cmd_status(args):
@@ -107,19 +126,18 @@ def cmd_status(args):
 
 
 def cmd_systemd(args, run_args):
-    has_valid_target = any(
-        arg == "--url" or arg == "http" or arg.isdigit() for arg in run_args
-    )
-    if not run_args or not has_valid_target:
+    if not run_args:
         sys.exit("cfq-tunnel systemd: pass the run options after --, e.g. cfq-tunnel systemd -- --url http://127.0.0.1:8000")
     executable = os.path.abspath(sys.argv[0]) if os.path.basename(sys.argv[0]).startswith("cfq-tunnel") else "cfq-tunnel"
 
-    cmd_parts = list(run_args)
-    if cmd_parts[0] != "run" and cmd_parts[0] != "http":
-        if cmd_parts[0].isdigit():
-            cmd_parts = ["http"] + cmd_parts
-        else:
-            cmd_parts = ["run"] + cmd_parts
+    cmd_parts = expand_shorthand(run_args)
+    if cmd_parts[0].startswith("-"):
+        cmd_parts = ["run"] + cmd_parts
+    parsed = build_parser().parse_args(cmd_parts)  # exits with an explanation when the options are wrong
+    if parsed.command not in ("run", "http"):
+        sys.exit(f"cfq-tunnel systemd: a unit can only run 'run' or 'http', not '{parsed.command}'")
+    if not (parsed.url or getattr(parsed, "port_or_url", "")):
+        sys.exit("cfq-tunnel systemd: specify a port or URL to tunnel, e.g. cfq-tunnel systemd -- http 8000")
 
     lines = [
         "[Unit]",
@@ -143,23 +161,19 @@ def cmd_systemd(args, run_args):
     print("\n".join(lines))
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    run_args = []
-    if "--" in argv:
-        index = argv.index("--")
-        argv, run_args = argv[:index], argv[index + 1:]
+def expand_shorthand(argv):
+    """`3000` or a URL as the first argument means `http 3000`."""
+    if argv and (argv[0].isdigit() or argv[0].startswith(("http://", "https://", "localhost:"))):
+        return ["http"] + list(argv)
+    return list(argv)
 
-    # Convenience shorthand: if first arg is a number or URL, automatically prepend "http"
-    if argv and argv[0] not in ("run", "status", "systemd", "http", "-h", "--help", "-v", "--version"):
-        if argv[0].isdigit() or argv[0].startswith(("http://", "https://", "localhost:")):
-            argv = ["http"] + argv
 
+def build_parser():
     parser = argparse.ArgumentParser(prog="cfq-tunnel",
                                      description="Keep a Cloudflare quick tunnel alive and publish its address.")
     parser.add_argument("--version", action="version", version=f"cfq-tunnel {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
-    
+
     # "http" shorthand command: e.g. cfq-tunnel http 3000
     http_parser = sub.add_parser("http", help="run a quick tunnel to a local port or URL (e.g. cfq-tunnel http 3000)")
     add_run_arguments(http_parser, url_required=False)
@@ -173,7 +187,17 @@ def main(argv=None):
     unit.add_argument("--name", default="cfq-tunnel")
     unit.add_argument("--user", default=os.environ.get("USER", "root"))
     unit.add_argument("--env-file", default="", help="EnvironmentFile for tokens (VERCEL_TOKEN, ...)")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    run_args = []
+    if "--" in argv:
+        index = argv.index("--")
+        argv, run_args = argv[:index], argv[index + 1:]
+
+    args = build_parser().parse_args(expand_shorthand(argv))
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
     if args.command in ("run", "http"):

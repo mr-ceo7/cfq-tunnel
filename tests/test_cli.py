@@ -82,3 +82,44 @@ def test_http_subcommand_dispatch(monkeypatch):
     cli.main(["http", "http://localhost:8080"])
     assert recorded_settings[-1].origin == "http://localhost:8080"
 
+def test_file_mode_option():
+    args = parse("--url", "http://x", "--write-file", "/tmp/u", "--file-mode", "0640")
+    assert cli.build_publishers(args)[0].mode == 0o640
+    for bad in ("rw", "999", "7777"):
+        with pytest.raises(SystemExit):
+            parse("--url", "http://x", "--file-mode", bad)
+
+
+@pytest.mark.parametrize("options, command", [
+    (["--url=http://127.0.0.1:8000"], "run --url=http://127.0.0.1:8000"),
+    (["8000", "--ipv4"], "http 8000 --ipv4"),
+    (["localhost:8000"], "http localhost:8000"),
+    (["http", "8000"], "http 8000"),
+    (["run", "--url", "8000"], "run --url 8000"),
+])
+def test_systemd_accepts_every_way_to_name_the_origin(options, command, capsys):
+    cli.main(["systemd", "--", *options])
+    assert f"cfq-tunnel {command}\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("options", [["--failures", "3"], ["http"], ["http", "--failures", "3"], ["status"],
+                                     ["--url", "http://x", "--no-such-option"]])
+def test_systemd_refuses_options_that_would_not_run(options, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["systemd", "--", *options])
+    assert exc.value.code not in (0, None)
+    assert capsys.readouterr().out == ""
+
+
+def test_settle_timeout_reaches_the_watchdog(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli.Watchdog, "run", lambda self: seen.append(self.settings.settle_timeout))
+    cli.main(["http", "3000"])
+    cli.main(["http", "3000", "--settle-timeout", "90"])
+    assert seen == [1800, 90]
+
+
+def test_a_webhook_without_a_scheme_is_refused_at_startup():
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["http", "3000", "--webhook", "example.com/hook"])
+    assert "must start with http:// or https://" in str(exc.value)

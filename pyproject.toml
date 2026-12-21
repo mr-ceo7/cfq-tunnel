@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cfq-tunnel"
-version = "1.0.0"
+version = "1.0.1"
 description = "Keep a Cloudflare quick tunnel alive and publish its changing address to Vercel Edge Config, webhooks, files or hooks"
 readme = "README.md"
 authors = [

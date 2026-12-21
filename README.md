@@ -41,10 +41,11 @@ A named tunnel fixes the address but needs a domain on Cloudflare's DNS. cfq-tun
 
 1. Starts `cloudflared tunnel --url <origin>` with its metrics server on a known port.
 2. Reads the assigned hostname from `cloudflared`'s `/quicktunnel` metrics endpoint.
-3. Waits until the new hostname actually answers (fresh hostnames take a few seconds to resolve).
-4. Publishes `https://<host>.trycloudflare.com` to every configured target. A failed publish is retried on the next pass.
+3. Waits until the new hostname actually answers (usually seconds, sometimes many minutes). One that stays silent for 30 minutes (`--settle-timeout`) is never published: the previous address stays in place and a fresh tunnel is tried, after 5 seconds at first and up to 5 minutes when launches keep failing. If your service is down, it waits for the service instead.
+4. Publishes `https://<host>.trycloudflare.com` to every configured target. A target that fails is retried on the next pass; the others aren't run again.
 5. Every 15 seconds, requests your health path through the tunnel. Anything below 500 counts as up; Cloudflare answers 502/530 when the tunnel is gone.
-6. After 3 failures in a row, or when `cloudflared` exits, stops it and goes back to step 1.
+6. When a check fails, requests the same path from your service directly. If the service itself is down, the tunnel and its address are kept until it is back.
+7. After 3 failures in a row with the service up, or when `cloudflared` exits, stops it and goes back to step 1.
 
 On SIGTERM or Ctrl-C it stops its `cloudflared` before exiting.
 
@@ -127,6 +128,7 @@ Runs a tunnel pointing to a local port or URL (e.g. `cfq-tunnel http 3000` or `c
 | `--health-path PATH` | `/` | Requested through the tunnel; use a cheap endpoint such as `/health` |
 | `--interval SECONDS` | `15` | Time between health checks |
 | `--failures N` | `3` | Failed checks in a row before a fresh tunnel |
+| `--settle-timeout SECONDS` | `1800` | How long a new address may take to answer before another tunnel is tried |
 | `--metrics HOST:PORT` | `127.0.0.1:20242` | `cloudflared` metrics address. **Use a different port per tunnel on one machine** |
 | `--cloudflared PATH` | from `PATH` | |
 | `--ipv4` | off | Resolve over IPv4 only for health checks (see [Things That Bite](#things-that-bite)) |
@@ -169,7 +171,7 @@ POSTs `{"url": "https://<host>.trycloudflare.com", "hostname": "<host>.trycloudf
 cfq-tunnel run --url http://127.0.0.1:8000 --write-file /run/my-app/url
 ```
 
-Writes the URL and a newline, atomically (write to a temp file, then rename).
+Writes the URL and a newline, atomically (write to a temp file, then rename). Files are readable by every user (`0644`); pass `--file-mode 0600` to change that.
 
 ### Shell hook
 
@@ -209,9 +211,9 @@ These all happened in production.
 
 - **ERR_CONTENT_DECODING_FAILED behind a proxy.** Cloudflare gzips responses. `fetch` in an edge proxy decompresses the body but keeps `Content-Encoding: gzip` on the headers; pass those through and browsers try to decompress again. Drop `content-encoding` and `content-length` from the proxied response (the example does).
 - **Your 502s become Cloudflare's 502 page.** When your service itself answers 502, Cloudflare replaces the body with its own HTML error page and your JSON error message is lost. Use 422 or 503 for upstream failures.
-- **Fresh hostnames don't resolve straight away.** The first health check against a brand-new hostname can fail for a few seconds. cfq-tunnel waits up to 60 seconds for it to answer before publishing and needs 3 failures in a row before giving up on a tunnel.
+- **Fresh hostnames don't resolve straight away.** It usually takes a few seconds, but in December 2026 Cloudflare took [minutes to create the DNS records](https://github.com/cloudflare/cloudflared/issues/1835). Restarting only begins the wait again. cfq-tunnel waits up to 30 minutes for a new address to answer, publishes it only once it does, and then needs 3 failures in a row before giving up on a tunnel. The machine running cfq-tunnel therefore has to be able to reach its own tunnel address.
 - **IPv6 on home networks.** Some networks resolve the tunnel over IPv6 but can't route it, which makes a healthy tunnel look dead. `--ipv4` keeps the health checks on IPv4.
-- **Two tunnels, one metrics port.** Each `cloudflared` on a machine needs its own `--metrics` port, or cfq-tunnel reads the other tunnel's hostname.
+- **Two tunnels, one metrics port.** Each `cloudflared` on a machine needs its own `--metrics` port, because that is where cfq-tunnel reads the hostname. If the port is taken, cfq-tunnel logs an error and keeps trying instead of publishing the other tunnel's address.
 - **Quick tunnels are best-effort.** Cloudflare describes them as intended for testing and development, with no uptime guarantee and some [limitations](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). When you have a domain on Cloudflare, a named tunnel gives you a fixed address and you won't need this.
 
 ## Development & Testing

@@ -101,3 +101,11 @@ def test_unreachable_endpoints_fail_cleanly(monkeypatch):
     assert EdgeConfig("ecfg_1", "tok").publish("https://x") is False
     assert Webhook("http://127.0.0.1:9").publish("https://x") is False
     assert publishers  # module imported
+
+
+def test_file_mode(tmp_path):
+    target = tmp_path / "url"
+    File(str(target)).publish("https://c.trycloudflare.com")
+    assert target.stat().st_mode & 0o777 == 0o644
+    File(str(target), mode=0o600).publish("https://c.trycloudflare.com")
+    assert target.stat().st_mode & 0o777 == 0o600
