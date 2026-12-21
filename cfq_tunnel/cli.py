@@ -9,6 +9,7 @@ import signal
 import sys
 
 from cfq_tunnel import __version__, cloudflared, config as config_file, logs, state
+from cfq_tunnel.gate import Gate
 from cfq_tunnel.manager import AlreadyRunning, Manager, signal_reload
 from cfq_tunnel.publishers import Command, EdgeConfig, File, Webhook
 from cfq_tunnel.watchdog import Settings, Watchdog, force_ipv4
@@ -96,6 +97,15 @@ def add_run_arguments(parser, url_required=True):
                              "(default: ~/.local/state/cfq-tunnel/<metrics address>.json)")
     parser.add_argument("--cloudflared", default="", help="path to cloudflared (default: from PATH)")
     parser.add_argument("--ipv4", action="store_true", help="resolve over IPv4 only for health checks")
+    guard = parser.add_argument_group("origin protection")
+    guard.add_argument("--protect", action="store_true",
+                       help="only pass requests that carry the shared secret in a header")
+    guard.add_argument("--secret-env", default="CFQ_ORIGIN_SECRET", metavar="NAME",
+                       help="environment variable holding the secret (default: CFQ_ORIGIN_SECRET)")
+    guard.add_argument("--secret-header", default="X-Tunnel-Secret", metavar="NAME",
+                       help="header that has to carry it (default: X-Tunnel-Secret)")
+    guard.add_argument("--open-path", action="append", metavar="PATH",
+                       help="path that needs no secret, with everything under it, e.g. /ws (repeatable)")
     pub = parser.add_argument_group("publishing a new address")
     pub.add_argument("--edge-config", metavar="ID", help="Vercel Edge Config id (ecfg_...) to upsert the URL into")
     pub.add_argument("--edge-config-key", default="api_origin", help="Edge Config item key (default: api_origin)")
@@ -117,7 +127,15 @@ def add_run_arguments(parser, url_required=True):
 def tunnel_setup(args, origin):
     """(settings, publishers) for parsed run options; ValueError when they don't add up."""
     publishers = build_publishers(args)
-    settings = Settings(origin=origin, health_path=args.health_path, interval=args.interval,
+    gate = None
+    if args.protect:
+        secret = _env(args.secret_env)
+        if not secret:
+            raise ValueError(f"--protect needs the secret in the environment variable {args.secret_env}")
+        gate = Gate(origin, secret, args.secret_header, args.open_path or ())
+    elif args.open_path:
+        raise ValueError("--open-path only means something with --protect")
+    settings = Settings(origin=origin, gate=gate, health_path=args.health_path, interval=args.interval,
                         failures=args.failures, metrics=args.metrics, binary=args.cloudflared,
                         standby_metrics=standby_metrics(args),
                         state_file=args.state_file or state.default_path(args.metrics),

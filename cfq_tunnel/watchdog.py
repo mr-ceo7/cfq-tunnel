@@ -38,6 +38,7 @@ class Settings:
     retry_delay: float = 5.0          # wait after a failed launch; doubles each time in a row...
     max_retry_delay: float = 300.0    # ...up to this
     standby_metrics: str = ""         # metrics address of a second, standby tunnel; "" for none
+    gate: object = None               # origin protection (cfq_tunnel.gate.Gate) in front of the origin, or None
     state_file: str = ""              # where the active address is recorded for `status`; "" for nowhere
     extra_args: list = field(default_factory=list)
 
@@ -52,10 +53,10 @@ def force_ipv4():
     socket.getaddrinfo = ipv4_only
 
 
-def check(url, timeout=10):
+def check(url, timeout=10, headers=None):
     """True when the URL answers with anything below 500 (Cloudflare answers 502/530 for a dead tunnel)."""
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "cfq-tunnel"}),
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "cfq-tunnel", **(headers or {})}),
                                     timeout=timeout) as response:
             return response.status < 500
     except urllib.error.HTTPError as exc:
@@ -230,10 +231,14 @@ class Watchdog:
         self.settings = settings
         self.publishers = list(publishers)
         binary = cloudflared.find_binary(settings.binary)
-        self._start = start or (lambda metrics: cloudflared.start(binary, settings.origin, metrics,
-                                                                  settings.extra_args))
+        gate = settings.gate
+        # With a gate, cloudflared serves the gate and the gate serves the origin. Health checks through the
+        # tunnel carry what the gate asks for; the direct check of the origin goes around it.
+        self._start = start or (lambda metrics: cloudflared.start(binary, gate.url if gate else settings.origin,
+                                                                  metrics, settings.extra_args))
         self._hostname = hostname or cloudflared.hostname
-        self._healthy = healthy or (lambda host: check(f"https://{host}{settings.health_path}"))
+        self._healthy = healthy or (lambda host: check(f"https://{host}{settings.health_path}",
+                                                       headers=gate.headers if gate else None))
         self._origin_up = origin_up or (lambda: check_origin(settings.origin, settings.health_path))
         self._sleep = sleep or self._pause
         self._clock = clock or time.monotonic
@@ -454,10 +459,14 @@ class Watchdog:
 
     def run(self):
         try:
+            if self.settings.gate:
+                self.settings.gate.start()
             while self.running:
                 self.step()
         finally:
             self._stop_process()
+            if self.settings.gate:
+                self.settings.gate.stop()
             if self.standby:
                 self.standby.stop()
             if self.recorded:  # only a file this run wrote
