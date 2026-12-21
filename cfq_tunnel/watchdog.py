@@ -225,6 +225,18 @@ class Standby:
         self.retry_at = self.watchdog._clock() + delay
 
 
+def attempt(publisher, *args):
+    """
+    publisher.publish(*args), with an exception counted as a failed publish. A publisher that raises must not
+    end the watchdog: its restart would throw away a working tunnel and ask Cloudflare for another.
+    """
+    try:
+        return publisher.publish(*args)
+    except Exception:  # noqa: BLE001
+        log.exception("Publishing to %s failed", publisher.name)
+        return False
+
+
 class Watchdog:
     def __init__(self, settings, publishers, *, start=None, hostname=None, healthy=None, origin_up=None, sleep=None,
                  clock=None):
@@ -373,7 +385,7 @@ class Watchdog:
     def _publish(self, host, standby_url, publishers):
         """Publish to each of `publishers`; returns the ones that failed."""
         url = f"https://{host}"
-        failed = [p for p in publishers if not p.publish(url, standby_url)]
+        failed = [p for p in publishers if not attempt(p, url, standby_url)]
         done = [p.name for p in publishers if p not in failed]
         if done:
             log.info("Published %s%s to %s", url, f" (standby {standby_url})" if standby_url else "", ", ".join(done))

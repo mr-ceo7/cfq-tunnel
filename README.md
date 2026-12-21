@@ -270,7 +270,7 @@ admin  https://third-one.trycloudflare.com   -                                  
 
 **One tunnel's trouble stays its own.** Each tunnel has its own `cloudflared` and its own watchdog thread. If a watchdog fails, it is logged and started again without touching the others. What they do share is the `cfq-tunnel up` process: if that is killed, every tunnel gets a new address, so run it [as a service](#running-as-a-service) and leave it running.
 
-**Where the files are.** State, logs and a pid file live in a directory per config file under `~/.local/state/cfq-tunnel/`. `list`, `logs` and `reload` find it from the same config file, run as the same user. When the service runs as another user, set `state_dir` and `log_dir` in the file to paths both can reach.
+**Where the files are.** State, logs and a pid file live in a directory per config file under `~/.local/state/cfq-tunnel/`, or in `state_dir` and `log_dir`; a relative path there is relative to the config file. `list`, `logs` and `reload` find it from the same config file, run as the same user. When the service runs as another user, set `state_dir` and `log_dir` in the file to paths both can reach.
 
 ## Origin Protection
 
