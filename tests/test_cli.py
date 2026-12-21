@@ -117,3 +117,9 @@ def test_settle_timeout_reaches_the_watchdog(monkeypatch):
     cli.main(["http", "3000"])
     cli.main(["http", "3000", "--settle-timeout", "90"])
     assert seen == [1800, 90]
+
+
+def test_a_webhook_without_a_scheme_is_refused_at_startup():
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["http", "3000", "--webhook", "example.com/hook"])
+    assert "must start with http:// or https://" in str(exc.value)

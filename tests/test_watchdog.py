@@ -277,3 +277,20 @@ def test_a_hostname_that_takes_many_minutes_is_not_thrown_away(caplog):
     h.watchdog.step()
     assert h.publisher.urls == ["https://slow.trycloudflare.com"] and len(h.processes) == 1
     assert caplog.text.count("can take several minutes") == 1
+
+
+def test_a_publisher_that_raises_is_a_failed_publish_not_a_crash(caplog):
+    class Broken(Recorder):
+        name = "broken"
+
+        def publish(self, url, *more):
+            super().publish(url)
+            raise ValueError("unknown url type")
+
+    broken, working = Broken(), Recorder()
+    h = Harness(["one.trycloudflare.com"], publisher=broken, more_publishers=[working])
+    for _ in range(3):
+        h.watchdog.step()
+    assert len(h.processes) == 1 and not h.processes[0].terminated  # the tunnel was not thrown away
+    assert len(broken.urls) == 3 and len(working.urls) == 1          # retried, like any failed publish
+    assert "Publishing to broken failed" in caplog.text and "unknown url type" in caplog.text

@@ -50,6 +50,8 @@ class Webhook:
     name = "webhook"
 
     def __init__(self, endpoint, token=""):
+        if not endpoint.startswith(("http://", "https://")):
+            raise ValueError(f"webhook {endpoint!r} must start with http:// or https://")
         self.endpoint, self.token = endpoint, token
 
     def publish(self, url):
