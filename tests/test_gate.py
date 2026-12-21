@@ -430,3 +430,56 @@ def test_the_watchdog_puts_the_gate_between_cloudflared_and_the_app(app, monkeyp
     assert started and started[0].startswith("http://127.0.0.1:") and started[0] != app  # the gate, not the app
     assert checked[0] == {"X-Tunnel-Secret": SECRET}
     assert gate._server is None  # stopped with the watchdog
+
+
+def test_hundreds_of_requests_in_flight_at_once(gated):
+    """300 connections put descriptor numbers past 1023, where select() gives up, and past the usual limit of 1024."""
+    count, release, in_flight = 300, threading.Event(), []
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_GET(self):
+            in_flight.append(self.path)
+            release.wait(30)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 512
+
+    server = Server(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    gate = gated(f"http://127.0.0.1:{server.server_port}")
+    port = int(gate.url.rsplit(":", 1)[1])
+    socks = []
+    try:
+        for number in range(count):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+            sock.sendall(f"GET /{number} HTTP/1.1\r\nHost: x\r\nX-Tunnel-Secret: {SECRET}\r\n\r\n".encode())
+            socks.append(sock)
+        deadline = time.monotonic() + 20
+        while len(in_flight) < count and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(in_flight) == count  # every one of them reached the service, all at the same time
+        release.set()
+        answers = []
+        for sock in socks:
+            data = b""
+            while b"ok" not in data:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            answers.append(data.split(b"\r\n", 1)[0])
+        assert [a for a in answers if b" 200 " not in a] == []
+    finally:
+        release.set()
+        for sock in socks:
+            sock.close()
+        server.shutdown()
+        server.server_close()

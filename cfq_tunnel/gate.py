@@ -30,6 +30,41 @@ HEAD_TIMEOUT = 30
 MAX_CONNECTIONS = 512
 BUFFER = 1024 * 1024  # most that is held for a slow reader, per direction
 MIN_SECRET = 16
+DESCRIPTORS = 16384  # open files to ask for: every connection takes two, and the usual limit is 1024
+
+
+def _raise_descriptor_limit():
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        wanted = DESCRIPTORS if hard == resource.RLIM_INFINITY else min(DESCRIPTORS, hard)
+        if soft != resource.RLIM_INFINITY and soft < wanted:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+            soft = wanted
+        if soft != resource.RLIM_INFINITY and soft < 2 * MAX_CONNECTIONS + 64:
+            log.warning("This system allows %d open files, fewer than %d connections at once need; raise it "
+                        "with `ulimit -n` or LimitNOFILE= if the gate gets busy", soft, MAX_CONNECTIONS)
+    except (ImportError, ValueError, OSError):  # no such limit here, or not ours to change
+        pass
+
+
+def _ready(readers, writers, timeout):
+    """
+    The sockets among `readers` that can be read and among `writers` that can be written, waiting up to
+    `timeout` seconds for one. poll() where there is one: select() refuses descriptor numbers above 1023,
+    which a few hundred open connections reach.
+    """
+    if not hasattr(select, "poll"):
+        readable, writable, _ = select.select(readers, writers, [], timeout)
+        return readable, writable
+    poller = select.poll()
+    for sock in {*readers, *writers}:
+        poller.register(sock, (select.POLLIN if sock in readers else 0) | (select.POLLOUT if sock in writers else 0))
+    fired = dict(poller.poll(timeout * 1000))
+    # A connection that closed or broke counts as ready, as it does for select(): the read or write then says so.
+    gone = select.POLLHUP | select.POLLERR | select.POLLNVAL
+    return ([sock for sock in readers if fired.get(sock.fileno(), 0) & (select.POLLIN | gone)],
+            [sock for sock in writers if fired.get(sock.fileno(), 0) & (select.POLLOUT | gone)])
 
 
 def _reply(status, reason, text):
@@ -106,6 +141,7 @@ class Gate:
             allow_reuse_address = True
             request_queue_size = 128
 
+        _raise_descriptor_limit()
         self._server = Server(("127.0.0.1", 0), Handler)
         threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True).start()
         log.info("Origin protection on: requests need the %s header%s", self.header,
@@ -267,7 +303,7 @@ class Gate:
             writers = [sock for sock, queued in ((upstream, to_upstream), (client, to_client)) if queued]
             # Decrypted bytes waiting inside the TLS layer don't show up in select().
             waiting = self.tls and upstream in readers and upstream.pending() > 0
-            readable, writable, _ = select.select(readers, writers, [], 0 if waiting else 5)
+            readable, writable = _ready(readers, writers, 0 if waiting else 5)
             if waiting and upstream not in readable:
                 readable.append(upstream)
             for sock in writable:
